@@ -4,18 +4,18 @@
 
 namespace ESP
 {
-    std::map<std::string, std::string> espItemsReverse;
-
-    std::map<std::string, std::string> espItemsAliases = {
-        { "爆炸绊雷",    "Explosive Trip Mine" },   // Explosive Trip Mine
-        { "发光棒",        "Glow Stick" },            // Glow Stick
-        { "熔锁器",        "Lock Melter" },           // Lock Melter
-        { "远程手电筒", "Long Range Flashlight" }, // Long Range Flashlight
-        { "结沫榴弹",    "C-Foam Grenade" },        // C-Foam Grenade
-        { "驱雾器",        "Fog Repeller" },          // Fog Repeller
-        { "IIx注射器",      "IIx Syringe" },           // IIx Syringe
-        { "I2-LP注射器",    "I2-LP Syringe" },         // I2-LP Syringe
-    };
+    std::map<std::string, std::string> espItemsReverse;
+
+    std::map<std::string, std::string> espItemsAliases = {
+        { "爆炸绊雷",    "Explosive Trip Mine" },   // Explosive Trip Mine
+        { "发光棒",        "Glow Stick" },            // Glow Stick
+        { "熔锁器",        "Lock Melter" },           // Lock Melter
+        { "远程手电筒", "Long Range Flashlight" }, // Long Range Flashlight
+        { "结沫榴弹",    "C-Foam Grenade" },        // C-Foam Grenade
+        { "驱雾器",        "Fog Repeller" },          // Fog Repeller
+        { "IIx注射器",      "IIx Syringe" },           // IIx Syringe
+        { "I2-LP注射器",    "I2-LP Syringe" },         // I2-LP Syringe
+    };
 
     std::map<std::string, WorldESPItem*> espItemsMap;
 
@@ -34,6 +34,7 @@ namespace ESP
     std::vector<WorldBulkheadDC> worldBulkheadDCs;
     std::vector<WorldTerminalItem> worldTerminals;
     std::vector<WorldGeneratorClusterRef> worldGeneratorClusters;
+    std::vector<WorldGeneratorCoreRef> worldGenerators;
 
     bool GetGeneratorPosition(app::LG_PowerGeneratorCluster* cluster, app::LG_PowerGenerator_Core* generator, int index, app::Vector3& out)
     {
@@ -240,98 +241,176 @@ namespace ESP
         return reinterpret_cast<app::Type*>(api.type_get_object(type));
     }
 
-    template <typename TCore, typename TItem, typename TMake>
-    static void RescanList(const char* className, std::mutex& mtx, std::vector<TItem>& out, TMake makeItem, std::string& log)
+    template <typename TCore, typename TItem, typename TMake>
+    static void RescanList(const char* className, std::mutex& mtx, std::vector<TItem>& out, TMake makeItem, std::string& log)
     {
-        auto type = FindType(className, log);
-        if (!type)
-        {
-            log += std::string(" ") + className + "=NOTYPE";
-            return;
-        }
-
-        auto objects = app::Object_1_FindObjectsOfType(type, NULL);
-        if (!objects)
-        {
-            log += std::string(" ") + className + "=NOARRAY";
-            return;
-        }
-
-        const int found = static_cast<int>(objects->max_length);
-        log += std::string(" ") + className + "=" + std::to_string(found);
-
-        // Never wipe a list because a scan came back empty.
-        if (found == 0)
-            return;
-
-        std::lock_guard<std::mutex> lock(mtx);
-        out.clear();
-        for (uint32_t i = 0; i < objects->max_length; i++)
-        {
-            auto core = reinterpret_cast<TCore*>(objects->vector[i]);
-            if (core)
-                out.push_back(makeItem(core));
-        }
-    }
-
-    void Rescan()
-    {
+        auto type = FindType(className, log);
+        if (!type)
+        {
+            log += std::string(" ") + className + "=NOTYPE";
+            return;
+        }
+
+        auto objects = app::Object_1_FindObjectsOfType(type, NULL);
+        if (!objects)
+        {
+            log += std::string(" ") + className + "=NOARRAY";
+            return;
+        }
+
+        const int found = static_cast<int>(objects->max_length);
+        log += std::string(" ") + className + "=" + std::to_string(found);
+
+        // Never wipe a list because a scan came back empty.
+        if (found == 0)
+            return;
+
+        std::lock_guard<std::mutex> lock(mtx);
+        out.clear();
+        for (uint32_t i = 0; i < objects->max_length; i++)
+        {
+            auto core = reinterpret_cast<TCore*>(objects->vector[i]);
+            if (core)
+                out.push_back(makeItem(core));
+        }
+    }
+
+    bool GetGeneratorCorePosition(app::LG_PowerGenerator_Core* core, app::Vector3& out)
+    {
+        if (!core)
+            return false;
+
+        if (core->fields.m_terminalItem)
+        {
+            auto terminalItem = reinterpret_cast<app::LG_GenericTerminalItem*>(core->fields.m_terminalItem);
+            if (IsUnityObjectAlive(terminalItem))
+            {
+                out = app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminalItem, NULL);
+                if (out.x != 0.0f || out.y != 0.0f || out.z != 0.0f)
+                    return true;
+            }
+        }
+
+        auto graphics = core->fields.m_graphics;
+        if (IsUnityObjectAlive(graphics))
+        {
+            auto transform = app::Component_1_get_transform(reinterpret_cast<app::Component_1*>(graphics), NULL);
+            if (IsUnityObjectAlive(transform))
+            {
+                out = app::Transform_get_position(transform, NULL);
+                return out.x != 0.0f || out.y != 0.0f || out.z != 0.0f;
+            }
+        }
+
+        return false;
+    }
+
+    // A class can resolve and still have zero instances because the game renamed it. Listing every
+    // class whose simple name contains the keyword puts the real name in the log instead of a guess.
+    static void LogClassesMatching(const char* keyword, std::string& log, int limit)
+    {
+        auto& api = GetDirectIl2Cpp(log);
+        auto domain = api.ok ? api.domain_get() : nullptr;
+        if (!domain)
+            return;
+
+        size_t assemblyCount = 0;
+        const Il2CppAssembly** assemblies = api.domain_get_assemblies(domain, &assemblyCount);
+        if (!assemblies)
+            return;
+
+        int logged = 0;
+        for (size_t i = 0; i < assemblyCount && logged < limit; i++)
+        {
+            auto image = api.assembly_get_image(assemblies[i]);
+            if (!image)
+                continue;
+            const size_t classCount = api.image_get_class_count(image);
+            for (size_t k = 0; k < classCount && logged < limit; k++)
+            {
+                auto klass = api.image_get_class(image, k);
+                if (!klass)
+                    continue;
+                const char* klassName = api.class_get_name(klass);
+                if (!klassName || !std::strstr(klassName, keyword))
+                    continue;
+                const char* ns = api.class_get_namespace ? api.class_get_namespace(klass) : "";
+                log += std::string(" {") + klassName + "/" + (ns && *ns ? ns : "empty") + "}";
+                logged++;
+            }
+        }
+        if (logged == 0)
+            log += std::string(" {no-class-with-") + keyword + "}";
+    }
+
+    void Rescan()
+    {
         std::string log = "Rescan:";
-        ProbeIl2Cpp(log);
-
-        RescanList<app::ConsumablePickup_Core, WorldPickupItem>("ConsumablePickup_Core",
-            G::worldItemsMtx, worldItems, [](app::ConsumablePickup_Core* c) {
-                return WorldPickupItem(reinterpret_cast<app::LG_PickupItem_Sync*>(c->fields.m_sync));
-            }, log);
-
-        RescanList<app::GenericSmallPickupItem_Core, WorldGenericItem>("GenericSmallPickupItem_Core",
-            G::worldGenericMtx, worldGenerics, [](app::GenericSmallPickupItem_Core* c) {
-                return WorldGenericItem(c);
-            }, log);
-
-        RescanList<app::ResourcePackPickup, WorldResourceItem>("ResourcePackPickup",
-            G::worldResourcePackMtx, worldResourcePacks, [](app::ResourcePackPickup* c) {
-                return WorldResourceItem(c);
-            }, log);
-
-        RescanList<app::CarryItemPickup_Core, WorldCarryItem>("CarryItemPickup_Core",
-            G::worldCarryMtx, worldCarryItems, [](app::CarryItemPickup_Core* c) {
-                return WorldCarryItem(c);
-            }, log);
-
-        RescanList<app::KeyItemPickup_Core, WorldKeyItem>("KeyItemPickup_Core",
-            G::worldKeyMtx, worldKeys, [](app::KeyItemPickup_Core* c) {
-                return WorldKeyItem(c);
-            }, log);
-
-        RescanList<app::ArtifactPickup_Core, WorldArtifactItem>("ArtifactPickup_Core",
-            G::worldArtifMtx, worldArtifacts, [](app::ArtifactPickup_Core* c) {
-                return WorldArtifactItem(c);
-            }, log);
-
-        RescanList<app::LG_HSU, WorldHSUItem>("LG_HSU",
-            G::worldHSUMtx, worldHSUItems, [](app::LG_HSU* c) {
-                return WorldHSUItem(c);
-            }, log);
-
-        RescanList<app::LG_BulkheadDoorController_Core, WorldBulkheadDC>("LG_BulkheadDoorController_Core",
-            G::worldBulkheadMtx, worldBulkheadDCs, [](app::LG_BulkheadDoorController_Core* c) {
-                return WorldBulkheadDC(c);
-            }, log);
-
-        RescanList<app::LG_ComputerTerminal, WorldTerminalItem>("LG_ComputerTerminal",
-            G::worldTerminalsMtx, worldTerminals, [](app::LG_ComputerTerminal* c) {
-                return WorldTerminalItem(c);
-            }, log);
-
-        RescanList<app::LG_PowerGeneratorCluster, WorldGeneratorClusterRef>("LG_PowerGeneratorCluster",
-            G::worldGeneratorMtx, worldGeneratorClusters, [](app::LG_PowerGeneratorCluster* c) {
-                return WorldGeneratorClusterRef(c);
-            }, log);
-
-        il2cppi_log_write(log);
-    }
-
+        ProbeIl2Cpp(log);
+
+        RescanList<app::ConsumablePickup_Core, WorldPickupItem>("ConsumablePickup_Core",
+            G::worldItemsMtx, worldItems, [](app::ConsumablePickup_Core* c) {
+                return WorldPickupItem(reinterpret_cast<app::LG_PickupItem_Sync*>(c->fields.m_sync));
+            }, log);
+
+        RescanList<app::GenericSmallPickupItem_Core, WorldGenericItem>("GenericSmallPickupItem_Core",
+            G::worldGenericMtx, worldGenerics, [](app::GenericSmallPickupItem_Core* c) {
+                return WorldGenericItem(c);
+            }, log);
+
+        RescanList<app::ResourcePackPickup, WorldResourceItem>("ResourcePackPickup",
+            G::worldResourcePackMtx, worldResourcePacks, [](app::ResourcePackPickup* c) {
+                return WorldResourceItem(c);
+            }, log);
+
+        RescanList<app::CarryItemPickup_Core, WorldCarryItem>("CarryItemPickup_Core",
+            G::worldCarryMtx, worldCarryItems, [](app::CarryItemPickup_Core* c) {
+                return WorldCarryItem(c);
+            }, log);
+
+        RescanList<app::KeyItemPickup_Core, WorldKeyItem>("KeyItemPickup_Core",
+            G::worldKeyMtx, worldKeys, [](app::KeyItemPickup_Core* c) {
+                return WorldKeyItem(c);
+            }, log);
+
+        RescanList<app::ArtifactPickup_Core, WorldArtifactItem>("ArtifactPickup_Core",
+            G::worldArtifMtx, worldArtifacts, [](app::ArtifactPickup_Core* c) {
+                return WorldArtifactItem(c);
+            }, log);
+
+        RescanList<app::LG_HSU, WorldHSUItem>("LG_HSU",
+            G::worldHSUMtx, worldHSUItems, [](app::LG_HSU* c) {
+                return WorldHSUItem(c);
+            }, log);
+
+        RescanList<app::LG_BulkheadDoorController_Core, WorldBulkheadDC>("LG_BulkheadDoorController_Core",
+            G::worldBulkheadMtx, worldBulkheadDCs, [](app::LG_BulkheadDoorController_Core* c) {
+                return WorldBulkheadDC(c);
+            }, log);
+
+        RescanList<app::LG_ComputerTerminal, WorldTerminalItem>("LG_ComputerTerminal",
+            G::worldTerminalsMtx, worldTerminals, [](app::LG_ComputerTerminal* c) {
+                return WorldTerminalItem(c);
+            }, log);
+
+        RescanList<app::LG_PowerGeneratorCluster, WorldGeneratorClusterRef>("LG_PowerGeneratorCluster",
+            G::worldGeneratorMtx, worldGeneratorClusters, [](app::LG_PowerGeneratorCluster* c) {
+                return WorldGeneratorClusterRef(c);
+            }, log);
+
+        RescanList<app::LG_PowerGenerator_Core, WorldGeneratorCoreRef>("LG_PowerGenerator_Core",
+            G::worldGeneratorMtx, worldGenerators, [](app::LG_PowerGenerator_Core* core) {
+                return WorldGeneratorCoreRef(core);
+            }, log);
+
+        if (worldGeneratorClusters.empty() && worldGenerators.empty())
+            LogClassesMatching("Generator", log, 12);
+        if (worldBulkheadDCs.empty())
+            LogClassesMatching("Bulkhead", log, 14);
+
+        il2cppi_log_write(log);
+    }
+
     void Init()
     {
         for (auto it = espItems.begin(); it != espItems.end(); ++it)

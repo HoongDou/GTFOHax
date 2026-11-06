@@ -974,6 +974,39 @@ void RenderGenerators()
             RenderESPText(w2sPos, color, outlineColor, espStr);
         }
     }
+    // Standalone generators (no cluster wrapper) - a level can use either shape.
+    for (auto coreIt = ESP::worldGenerators.begin(); coreIt != ESP::worldGenerators.end(); ++coreIt)
+    {
+        auto core = coreIt->core;
+        if (!core || !coreIt->alive())
+            continue;
+
+        app::Vector3 position;
+        if (!ESP::GetGeneratorCorePosition(core, position))
+            continue;
+
+        float distance = app::Vector3_Distance(position, G::localPlayer->fields.m_goodPosition, NULL);
+        if (distance > espGeneratorSetting->renderDistance)
+            continue;
+
+        ImVec2 w2sPos;
+        if (!Math::WorldToScreen(position, w2sPos))
+            continue;
+
+        std::string label = il2cppi_to_string(core->fields.m_itemKey);
+        if (label.empty())
+            label = "Generator";
+
+        std::string espStr = label;
+        if (core->fields.m_serialNumber > 0)
+            espStr += " #" + std::to_string(core->fields.m_serialNumber);
+        if (core->fields.m_isWardenObjective)
+            espStr += " (OBJ)";
+        espStr += " [" + std::to_string(llround(distance)) + "m]";
+
+        RenderESPText(w2sPos, color, outlineColor, espStr);
+    }
+
     G::worldGeneratorMtx.unlock();
 }
 
@@ -1317,7 +1350,7 @@ void RenderESP()
             s_lastLog = nowTick;
 
             size_t nEnemies = 0, nItems = 0, nGenerics = 0, nResPack = 0, nCarry = 0, nKey = 0;
-            size_t nArtifact = 0, nTerminal = 0, nHSU = 0, nBulkhead = 0, nGenerator = 0;
+            size_t nArtifact = 0, nTerminal = 0, nHSU = 0, nBulkhead = 0, nGenerator = 0, nGenCore = 0;
             auto snap = Enemy::enemiesReady.load();
             if (snap) nEnemies = snap->size();
             { std::lock_guard<std::mutex> lk(G::worldItemsMtx);        nItems     = ESP::worldItems.size(); }
@@ -1329,7 +1362,8 @@ void RenderESP()
             { std::lock_guard<std::mutex> lk(G::worldTerminalsMtx);    nTerminal  = ESP::worldTerminals.size(); }
             { std::lock_guard<std::mutex> lk(G::worldHSUMtx);          nHSU       = ESP::worldHSUItems.size(); }
             { std::lock_guard<std::mutex> lk(G::worldBulkheadMtx);     nBulkhead  = ESP::worldBulkheadDCs.size(); }
-            { std::lock_guard<std::mutex> lk(G::worldGeneratorMtx);    nGenerator = ESP::worldGeneratorClusters.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldGeneratorMtx);    nGenerator = ESP::worldGeneratorClusters.size();
+                                                                        nGenCore   = ESP::worldGenerators.size(); }
 
             il2cppi_log_write(
                 "ESP_DIAG enemies=" + std::to_string(nEnemies) +
@@ -1342,7 +1376,8 @@ void RenderESP()
                 " terminal="        + std::to_string(nTerminal) +
                 " hsu="             + std::to_string(nHSU) +
                 " bulkhead="        + std::to_string(nBulkhead) +
-                " generator="       + std::to_string(nGenerator));
+                " generator="       + std::to_string(nGenerator) +
+                " genCore="         + std::to_string(nGenCore));
         }
     }
 }

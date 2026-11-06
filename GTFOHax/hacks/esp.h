@@ -420,7 +420,29 @@ namespace ESP
 
     extern std::vector<WorldBulkheadDC> worldBulkheadDCs;
     extern std::vector<WorldTerminalItem> worldTerminals;
+    // A level's generator objective can spawn either a cluster (with m_generators) or standalone
+    // LG_PowerGenerator_Core objects. Registered separately so both shapes show up.
+    struct WorldGeneratorCoreRef
+    {
+        app::LG_PowerGenerator_Core* core;
+
+        WorldGeneratorCoreRef(app::LG_PowerGenerator_Core* core)
+        {
+            this->core = core;
+        }
+
+        bool alive() const
+        {
+            return IsUnityObjectAlive(core);
+        }
+    };
+
     extern std::vector<WorldGeneratorClusterRef> worldGeneratorClusters;
+    extern std::vector<WorldGeneratorCoreRef> worldGenerators;
+
+    // Position of a standalone generator: its locator beacon when the terminal item is bound,
+    // otherwise the transform of its graphics component.
+    bool GetGeneratorCorePosition(app::LG_PowerGenerator_Core* core, app::Vector3& out);
 
     // Resolve a generator's world position: its bound locator beacon when the terminal item is up,
     // otherwise the cluster's placement transform for that slot.
