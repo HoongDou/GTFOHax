@@ -25,6 +25,7 @@ namespace ESP
         { "Explosive Trip Mine", "Explosive Trip Mine" },
         { "Fog Repeller", "Fog Repeller" },
         { "Fog Repeller Turbine", "Fog Repeller Turbine" },
+        { "GENERATOR", "Power Generator" },
         { "Glow Stick", "Glow Stick" },
         { "GLP Hormone", "GLP Canister" },
         { "Hard drive", "Hard Drive" },
@@ -335,6 +336,25 @@ namespace ESP
         }
     };
 
+    // Power generator cluster (the "power up the generators" objective). LG_PowerGenerator_Core has
+    // no exported Setup function in the current dump, so hook the cluster instead and read
+    // fields.m_generators live at draw time. Re-reading the array every frame survives checkpoint
+    // reloads with no cache to invalidate, and a destroyed cluster just fails alive().
+    struct WorldGeneratorClusterRef
+    {
+        app::LG_PowerGeneratorCluster* cluster;
+
+        WorldGeneratorClusterRef(app::LG_PowerGeneratorCluster* cluster)
+        {
+            this->cluster = cluster;
+        }
+
+        bool alive() const
+        {
+            return IsUnityObjectAlive(cluster);
+        }
+    };
+
     struct AgentESPSection
     {
         std::string type;
@@ -380,6 +400,11 @@ namespace ESP
     };
 
     extern std::map<std::string, std::string> espItemsReverse;
+
+    // ItemDataBlock._PublicName is localized, so a non-English client reports e.g. "爆炸绊雷" and the
+    // English keys above never match. Maps an observed localized public name to its canonical code.
+    // Entries come from real client logs (ERROR: <name> does not exist in espItemsMap), not guesses.
+    extern std::map<std::string, std::string> espItemsAliases;
     extern std::map<std::string, WorldESPItem*> espItemsMap;
 
     extern KeyBindToggle worldESPToggleKey;
@@ -395,7 +420,18 @@ namespace ESP
 
     extern std::vector<WorldBulkheadDC> worldBulkheadDCs;
     extern std::vector<WorldTerminalItem> worldTerminals;
+    extern std::vector<WorldGeneratorClusterRef> worldGeneratorClusters;
+
+    // Resolve a generator's world position: its bound locator beacon when the terminal item is up,
+    // otherwise the cluster's placement transform for that slot.
+    bool GetGeneratorPosition(app::LG_PowerGeneratorCluster* cluster, app::LG_PowerGenerator_Core* generator, int index, app::Vector3& out);
 
     void Init();
     void UpdateInput();
+
+    // Enumerate objects that already exist in the level and rebuild every world list. Required when
+    // the DLL is injected while a level is already running: the *_Setup hooks only fire at spawn, so
+    // nothing gets registered and the ESP stays empty until the next level load.
+    // Must run on the game thread (post it through G::callbacks).
+    void Rescan();
 }

@@ -23,6 +23,7 @@ namespace G {
     std::mutex worldTerminalsMtx;
     std::mutex worldHSUMtx;
     std::mutex worldBulkheadMtx;
+    std::mutex worldGeneratorMtx;
     std::mutex imguiMtx;
     std::mutex enemyAimMtx;
     std::mutex matrixMtx;
@@ -33,8 +34,11 @@ namespace G {
     KeyBind menuKey(KeyBind::INSERT);
     KeyBind unloadKey(KeyBind::DEL);
 
-    bool watermark = true;
+    bool watermark = false;
     int watermarkCorner = 0;
+
+    // ESP Diagnostic
+    bool espDiagnostic = false;
 
     app::Camera* mainCamera = NULL;
     app::Matrix4x4 w2CamMatrix;

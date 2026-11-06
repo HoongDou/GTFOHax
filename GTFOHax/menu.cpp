@@ -596,6 +596,10 @@ void RenderTabMisc()
     ImGui::PopID();
 
     ImGui::Checkbox(I18N::T("misc_watermark"), &G::watermark);
+    ImGui::Checkbox("ESP Diagnostic", &G::espDiagnostic);
+    ImGui::SameLine();
+    if (ImGui::Button("Rescan world objects"))
+        G::callbacks.push([] { ESP::Rescan(); });
     
     // Dynamically generate corner options
     const char* cornerItems[4];
@@ -678,6 +682,12 @@ void RenderPickupItem(app::LG_PickupItem_Sync* pickupItem, app::pPickupItemState
     if (itemCode == "BACKUP_DATA_CUBE")
         itemCode = "DATA_CUBE";
 
+    // A localized client reports a translated _PublicName; map it back to the canonical code so the
+    // existing espItems entry (its checkbox, colour and render distance) applies.
+    auto aliasIt = ESP::espItemsAliases.find(itemCode);
+    if (aliasIt != ESP::espItemsAliases.end())
+        itemCode = aliasIt->second;
+
     auto it = ESP::espItemsMap.find(itemCode);
     if (it == ESP::espItemsMap.end())
     {
@@ -687,12 +697,18 @@ void RenderPickupItem(app::LG_PickupItem_Sync* pickupItem, app::pPickupItemState
             std::string error = "ERROR: " + itemName + " does not exist in espItemsMap. Please report this.";
             il2cppi_log_write(error);
         }
-#ifdef _DEBUG
-        std::string espStr = itemName + " [" + std::to_string(llround(distance)) + "m]";
-        ImU32 color = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-        ImU32 outlineColor = ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
-        RenderESPText(w2sPos, color, outlineColor, espStr);
-#endif // _DEBUG
+        // Behind the Misc "ESP Diagnostic" toggle: draw unmatched items in yellow together with the
+        // language-independent internal name, so a missing entry can be identified in game.
+        if (G::espDiagnostic)
+        {
+            std::string internalName = il2cppi_to_string(app::Object_1_GetName(
+                reinterpret_cast<app::Object_1*>(pickupItem->fields.item), NULL));
+            std::string espStr = "UNKNOWN: " + itemName + " <" + internalName + "> ["
+                + std::to_string(llround(distance)) + "m]";
+            ImU32 color = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 0.0f, 1.0f));
+            ImU32 outlineColor = ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
+            RenderESPText(w2sPos, color, outlineColor, espStr);
+        }
         return;
     }
 
@@ -904,6 +920,63 @@ void RenderBulkheads()
     G::worldBulkheadMtx.unlock();
 }
 
+void RenderGenerators()
+{
+    auto espGeneratorSetting = ESP::espItemsMap["GENERATOR"];
+    if (!espGeneratorSetting || !espGeneratorSetting->enabled)
+        return;
+
+    if (!G::localPlayer)
+        return;
+
+    ImU32 color = ImGui::GetColorU32(espGeneratorSetting->renderColor);
+    ImU32 outlineColor = ImGui::GetColorU32(espGeneratorSetting->outlineColor);
+
+    G::worldGeneratorMtx.lock();
+    for (auto clusterIt = ESP::worldGeneratorClusters.begin(); clusterIt != ESP::worldGeneratorClusters.end(); ++clusterIt)
+    {
+        auto cluster = clusterIt->cluster;
+        if (!cluster || !clusterIt->alive() || !cluster->fields.m_generators)
+            continue;
+
+        int generatorCount = static_cast<int>(cluster->fields.m_generators->max_length);
+        for (int i = 0; i < generatorCount; i++)
+        {
+            auto generator = cluster->fields.m_generators->vector[i];
+            if (!generator)
+                continue;
+
+            app::Vector3 position;
+            if (!ESP::GetGeneratorPosition(cluster, generator, i, position))
+                continue;
+
+            float distance = app::Vector3_Distance(position, G::localPlayer->fields.m_goodPosition, NULL);
+            if (distance > espGeneratorSetting->renderDistance)
+                continue;
+
+            ImVec2 w2sPos;
+            if (!Math::WorldToScreen(position, w2sPos))
+                continue;
+
+            std::string label = il2cppi_to_string(generator->fields.m_itemKey);
+            if (label.empty())
+                label = il2cppi_to_string(cluster->fields.m_itemKey);
+            if (label.empty())
+                label = "Generator";
+
+            std::string espStr = label;
+            if (generator->fields.m_serialNumber > 0)
+                espStr += " #" + std::to_string(generator->fields.m_serialNumber);
+            if (generator->fields.m_isWardenObjective)
+                espStr += " (OBJ)";
+            espStr += " [" + std::to_string(llround(distance)) + "m]";
+
+            RenderESPText(w2sPos, color, outlineColor, espStr);
+        }
+    }
+    G::worldGeneratorMtx.unlock();
+}
+
 void RenderWorldESP()
 {
     RenderWorldItems();
@@ -914,7 +987,9 @@ void RenderWorldESP()
     RenderGenerics();
     RenderCarryItems();
     RenderHSUs();
+
     RenderBulkheads();
+    RenderGenerators();
 }
 
 void DrawBone(ImU32 color, Enemy::EnemyInfo* info, app::HumanBodyBones__Enum startBone, app::HumanBodyBones__Enum endBone, float thickness)
@@ -1228,6 +1303,47 @@ void RenderESP()
         RenderAimbotESP();
         Aimbot::RenderHitGhosts();   // Render magic bullet hit ghost effects
         Aimbot::RenderBulletRays();  // Render magic bullet trajectory rays
+
+    }
+
+    // ESP Diagnostic: one line every 2s listing every world list size. Toggle it in Misc; it is the
+    // fastest way to tell "list empty" (registration problem) from "list full but nothing drawn".
+    if (G::espDiagnostic)
+    {
+        static ULONGLONG s_lastLog = 0;
+        const ULONGLONG nowTick = GetTickCount64();
+        if (nowTick - s_lastLog >= 2000)
+        {
+            s_lastLog = nowTick;
+
+            size_t nEnemies = 0, nItems = 0, nGenerics = 0, nResPack = 0, nCarry = 0, nKey = 0;
+            size_t nArtifact = 0, nTerminal = 0, nHSU = 0, nBulkhead = 0, nGenerator = 0;
+            auto snap = Enemy::enemiesReady.load();
+            if (snap) nEnemies = snap->size();
+            { std::lock_guard<std::mutex> lk(G::worldItemsMtx);        nItems     = ESP::worldItems.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldGenericMtx);      nGenerics  = ESP::worldGenerics.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldResourcePackMtx); nResPack   = ESP::worldResourcePacks.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldCarryMtx);        nCarry     = ESP::worldCarryItems.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldKeyMtx);          nKey       = ESP::worldKeys.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldArtifMtx);        nArtifact  = ESP::worldArtifacts.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldTerminalsMtx);    nTerminal  = ESP::worldTerminals.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldHSUMtx);          nHSU       = ESP::worldHSUItems.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldBulkheadMtx);     nBulkhead  = ESP::worldBulkheadDCs.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldGeneratorMtx);    nGenerator = ESP::worldGeneratorClusters.size(); }
+
+            il2cppi_log_write(
+                "ESP_DIAG enemies=" + std::to_string(nEnemies) +
+                " items="           + std::to_string(nItems) +
+                " generics="        + std::to_string(nGenerics) +
+                " respack="         + std::to_string(nResPack) +
+                " carry="           + std::to_string(nCarry) +
+                " key="             + std::to_string(nKey) +
+                " artifact="        + std::to_string(nArtifact) +
+                " terminal="        + std::to_string(nTerminal) +
+                " hsu="             + std::to_string(nHSU) +
+                " bulkhead="        + std::to_string(nBulkhead) +
+                " generator="       + std::to_string(nGenerator));
+        }
     }
 }
 

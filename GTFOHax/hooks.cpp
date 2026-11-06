@@ -166,6 +166,8 @@ void Hooks::InitHooks()
     HOOKATTACH(LG_HSU_Setup);
     HOOKATTACH(LG_BulkheadDoorController_Core_Setup);
     HOOKATTACH(LG_ComputerTerminal_Setup);
+    HOOKATTACH(LG_PowerGeneratorCluster_Setup);
+    HOOKATTACH(LG_PowerGeneratorCluster_OnBuildDone);
 
     HOOKATTACH(GameStateManager_ChangeState);
     HOOKATTACH(Application_Quit);
@@ -932,6 +934,39 @@ void Hooks::hkLG_ComputerTerminal_Setup(app::LG_ComputerTerminal* __this, app::T
     G::worldTerminalsMtx.unlock();
 }
 
+// Generators only exist as children of an LG_PowerGeneratorCluster, and the cluster is what the
+// level actually spawns, so latch onto the cluster. m_generators is read live while drawing, which
+// means a cluster whose array fills in later (or refills after a checkpoint) needs no re-register.
+static void RegisterGeneratorCluster(app::LG_PowerGeneratorCluster* cluster)
+{
+    if (!cluster)
+        return;
+
+    std::lock_guard<std::mutex> lock(G::worldGeneratorMtx);
+    for (auto it = ESP::worldGeneratorClusters.begin(); it != ESP::worldGeneratorClusters.end(); ++it)
+    {
+        if (it->cluster == cluster)
+            return;
+    }
+    ESP::worldGeneratorClusters.push_back(ESP::WorldGeneratorClusterRef(cluster));
+}
+
+void Hooks::hkLG_PowerGeneratorCluster_Setup(app::LG_PowerGeneratorCluster* __this, int32_t objectiveChainIndex, MethodInfo* method)
+{
+    static auto fpOFunc = reinterpret_cast<void (*)(app::LG_PowerGeneratorCluster*, int32_t, MethodInfo*)>(hooks["LG_PowerGeneratorCluster_Setup"]);
+    fpOFunc(__this, objectiveChainIndex, method);
+
+    RegisterGeneratorCluster(__this);
+}
+
+void Hooks::hkLG_PowerGeneratorCluster_OnBuildDone(app::LG_PowerGeneratorCluster* __this, MethodInfo* method)
+{
+    static auto fpOFunc = reinterpret_cast<void (*)(app::LG_PowerGeneratorCluster*, MethodInfo*)>(hooks["LG_PowerGeneratorCluster_OnBuildDone"]);
+    fpOFunc(__this, method);
+
+    RegisterGeneratorCluster(__this);
+}
+
 void Hooks::hkGameStateManager_ChangeState(app::eGameStateName__Enum nextState, MethodInfo* method)
 {
     static auto fpOFunc = reinterpret_cast<void (*)(app::eGameStateName__Enum, MethodInfo*)>(hooks["GameStateManager_ChangeState"]);
@@ -989,6 +1024,9 @@ void Hooks::hkGameStateManager_ChangeState(app::eGameStateName__Enum nextState, 
             G::worldBulkheadMtx.lock();
             ESP::worldBulkheadDCs.clear();
             G::worldBulkheadMtx.unlock();
+            G::worldGeneratorMtx.lock();
+            ESP::worldGeneratorClusters.clear();
+            G::worldGeneratorMtx.unlock();
         }
     }
 }

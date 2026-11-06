@@ -35,6 +35,9 @@ namespace Hooks
 
     void hkLG_ComputerTerminal_Setup(app::LG_ComputerTerminal* __this, app::TerminalStartStateData* startStateData, app::TerminalPlacementData* terminalPlacementData, MethodInfo* method);
 
+    void hkLG_PowerGeneratorCluster_Setup(app::LG_PowerGeneratorCluster* __this, int32_t objectiveChainIndex, MethodInfo* method);
+    void hkLG_PowerGeneratorCluster_OnBuildDone(app::LG_PowerGeneratorCluster* __this, MethodInfo* method);
+
     void hkGameStateManager_ChangeState(app::eGameStateName__Enum nextState, MethodInfo* method);
     
     void hkApplication_Quit(int32_t exitCode, MethodInfo* method);

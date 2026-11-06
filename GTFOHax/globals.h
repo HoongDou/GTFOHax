@@ -42,6 +42,7 @@ namespace G {
     extern std::mutex worldTerminalsMtx;
     extern std::mutex worldHSUMtx;
     extern std::mutex worldBulkheadMtx;
+    extern std::mutex worldGeneratorMtx;
     extern std::mutex imguiMtx;
     extern std::mutex enemyAimMtx;
     extern std::mutex matrixMtx;
@@ -54,6 +55,9 @@ namespace G {
 
     extern bool watermark;
     extern int watermarkCorner;
+
+    // ESP Diagnostic
+    extern bool espDiagnostic;
 
     extern app::Camera* mainCamera;
     extern app::Matrix4x4 w2CamMatrix;
