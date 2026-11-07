@@ -56,6 +56,20 @@ namespace G {
     extern bool watermark;
     extern int watermarkCorner;
 
+    // World ESP label stacking. Closer than worldNearRadius is drawn on the object immediately.
+    // Farther labels are laid out at their own screen position first and only pushed down when their
+    // text rectangle would overlap one already placed (worldLabelGap = extra spacing in pixels).
+    // Entries are ordered by type (nearest member first), then by distance, so same kinds group up.
+    extern bool worldStackEnabled;
+    extern float worldNearRadius;
+    extern int worldLabelGap;
+    // Labels whose screen X differ by at most this many pixels are snapped to one column. Without it
+    // the layout jitters every frame and the push chain flickers.
+    extern int worldLabelAlignPx;
+    // 0 = left, 1 = center, 2 = right. Applies inside a column: every label in a column shares one
+    // left (or right) edge, so a stack reads as a block instead of a ragged one.
+    extern int worldLabelAlign;
+
     // ESP Diagnostic
     extern bool espDiagnostic;
 

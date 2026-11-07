@@ -440,6 +440,26 @@ namespace ESP
     extern std::vector<WorldGeneratorClusterRef> worldGeneratorClusters;
     extern std::vector<WorldGeneratorCoreRef> worldGenerators;
 
+    // A far world label captured while a world renderer runs, drawn later as a stacked grid.
+    struct WorldStackItem
+    {
+        std::string text;    // rendered line, e.g. "MediPack [18m]"
+        std::string group;   // merge key, e.g. the item code or "Generator"
+        float distance;
+        ImVec2 screenPos;    // where it would have been drawn unstacked
+        ImU32 color;
+        ImU32 outline;
+    };
+    extern std::vector<WorldStackItem> worldStackItems;
+
+    // Rectangles already occupied on screen this frame (near labels are drawn first and have the
+    // highest priority, so far labels must be placed around them).
+    struct WorldPlacedRect
+    {
+        float x0, y0, x1, y1;
+    };
+    extern std::vector<WorldPlacedRect> worldPlacedRects;
+
     // Position of a standalone generator: its locator beacon when the terminal item is bound,
     // otherwise the transform of its graphics component.
     bool GetGeneratorCorePosition(app::LG_PowerGenerator_Core* core, app::Vector3& out);

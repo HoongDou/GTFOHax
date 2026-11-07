@@ -43,6 +43,202 @@ ImVec2 RenderESPText(ImVec2 drawPos, ImU32 color, ImU32 outlineColor, std::strin
     return textSize;
 }
 
+// Angle of a screen point away from the crosshair, in degrees, derived from the camera FOV. Used to
+// decide whether a far label is "in view" for the stacking column.
+static float WorldLabelScreenAngleDeg(ImVec2 pos)
+{
+    const float halfW = G::screenWidth * 0.5f;
+    const float halfH = G::screenHeight * 0.5f;
+    if (halfW <= 0.0f || halfH <= 0.0f)
+        return 0.0f;
+
+    float vFovDeg = 60.0f;
+    if (G::mainCamera)
+    {
+        const float fov = app::Camera_get_fieldOfView(G::mainCamera, NULL);
+        if (fov > 1.0f && fov < 179.0f)
+            vFovDeg = fov;
+    }
+
+    const float aspect = halfH > 0.0f ? (halfW / halfH) : 1.0f;
+    const float tanV = tanf((vFovDeg * 0.5f) * 3.14159265f / 180.0f);
+    const float tanH = tanV * aspect;
+
+    const float nx = (pos.x - halfW) / halfW;
+    const float ny = (pos.y - halfH) / halfH;
+
+    const float ax = fabsf(atanf(nx * tanH) * 180.0f / 3.14159265f);
+    const float ay = fabsf(atanf(ny * tanV) * 180.0f / 3.14159265f);
+    return (std::max)(ax, ay);
+}
+
+// Near labels are drawn on the object immediately and registered as occupied space (top priority).
+// Farther labels are collected and laid out at their own screen position; a label only moves when its
+// text rectangle would overlap something already placed.
+void QueueWorldLabel(ImVec2 w2sPos, float distance, const char* group, const std::string& text,
+                     ImU32 color, ImU32 outline)
+{
+    if (!G::worldStackEnabled || distance <= G::worldNearRadius)
+    {
+        RenderESPText(w2sPos, color, outline, text);
+
+        // Reserve the space so stacked labels keep clear of it.
+        ImGui::PushFont(G::espFont);
+        const ImVec2 size = ImGui::CalcTextSize(text.c_str());
+        ImGui::PopFont();
+
+        const float gap = (float)(std::max)(0, G::worldLabelGap);
+        const float x = w2sPos.x - size.x * 0.5f;
+        const float y = w2sPos.y - size.y * 0.5f;
+        ESP::worldPlacedRects.push_back(ESP::WorldPlacedRect{ x - gap, y - gap, x + size.x + gap, y + size.y + gap });
+        return;
+    }
+
+    if (ESP::worldStackItems.size() >= 160)
+        return;
+
+    ESP::worldStackItems.push_back(ESP::WorldStackItem{ text, group ? group : "", distance, w2sPos, color, outline });
+}
+
+// Order: type first (the group whose nearest member is closest wins), then distance inside a type.
+// X is snapped per column so labels sharing a column stay put instead of jittering.
+// Placement slides down, then up, and finally falls back to the original spot - a label is never
+// dropped, which is what made entries vanish at some view angles.
+void RenderWorldLabelStack()
+{
+    if (ESP::worldStackItems.empty())
+        return;
+
+    auto& items = ESP::worldStackItems;
+
+    std::map<std::string, float> groupNearest;
+    for (const auto& item : items)
+    {
+        auto found = groupNearest.find(item.group);
+        if (found == groupNearest.end())
+            groupNearest[item.group] = item.distance;
+        else if (item.distance < found->second)
+            found->second = item.distance;
+    }
+
+    std::sort(items.begin(), items.end(),
+        [&groupNearest](const ESP::WorldStackItem& a, const ESP::WorldStackItem& b) {
+            const float nearestA = groupNearest[a.group];
+            const float nearestB = groupNearest[b.group];
+            if (nearestA != nearestB)
+                return nearestA < nearestB;
+            if (a.group != b.group)
+                return a.group < b.group;
+            return a.distance < b.distance;
+        });
+
+    ImGui::PushFont(G::espFont);
+
+    // Column snapping: bucket labels by screen X. A column shares one reference X and one width, so
+    // every label in it can be aligned to the same edge.
+    std::vector<size_t> byX(items.size());
+    for (size_t k = 0; k < items.size(); k++)
+        byX[k] = k;
+    std::sort(byX.begin(), byX.end(), [&items](size_t a, size_t b) {
+        return items[a].screenPos.x < items[b].screenPos.x;
+    });
+
+    std::vector<int> bucketOf(items.size(), 0);
+    std::vector<float> bucketCenter, bucketMaxW;
+    std::vector<int> bucketCount;
+    {
+        const float tolerance = (float)(std::max)(0, G::worldLabelAlignPx);
+        for (size_t k = 0; k < byX.size(); k++)
+        {
+            const size_t idx = byX[k];
+            const float x = items[idx].screenPos.x;
+            const float w = ImGui::CalcTextSize(items[idx].text.c_str()).x;
+
+            if (bucketCenter.empty() || fabsf(x - bucketCenter.back()) > tolerance)
+            {
+                bucketCenter.push_back(x);
+                bucketMaxW.push_back(w);
+                bucketCount.push_back(1);
+                bucketOf[idx] = (int)bucketCenter.size() - 1;
+            }
+            else
+            {
+                const int b = (int)bucketCenter.size() - 1;
+                bucketCenter[b] = (bucketCenter[b] * (float)bucketCount[b] + x) / (float)(bucketCount[b] + 1);
+                bucketCount[b]++;
+                bucketMaxW[b] = (std::max)(bucketMaxW[b], w);
+                bucketOf[idx] = b;
+            }
+        }
+    }
+
+    std::vector<ESP::WorldPlacedRect> placed = ESP::worldPlacedRects;   // near labels win
+    placed.reserve(placed.size() + items.size());
+
+    const float gap = (float)(std::max)(0, G::worldLabelGap);
+    const float screenH = (float)G::screenHeight;
+
+    for (size_t idx = 0; idx < items.size(); idx++)
+    {
+        const auto& label = items[idx];
+        const ImVec2 size = ImGui::CalcTextSize(label.text.c_str());
+        const float step = size.y + gap + 1.0f;
+
+        const int bucket = bucketOf[idx];
+        const float colCenter = bucketCenter[bucket];
+        const float colWidth = bucketMaxW[bucket];
+        float x = colCenter - colWidth * 0.5f;                    // left aligned inside the column
+        if (G::worldLabelAlign == 1)
+            x = colCenter - size.x * 0.5f;                        // centered
+        else if (G::worldLabelAlign == 2)
+            x = colCenter + colWidth * 0.5f - size.x;             // right aligned
+        const float startY = label.screenPos.y - size.y * 0.5f;
+        float y = startY;
+
+        auto free = [&](float testY) {
+            const ESP::WorldPlacedRect rect{ x - gap, testY - gap, x + size.x + gap, testY + size.y + gap };
+            for (const auto& other : placed)
+            {
+                if (!(rect.x1 < other.x0 || rect.x0 > other.x1 || rect.y1 < other.y0 || rect.y0 > other.y1))
+                    return false;
+            }
+            return testY >= 0.0f && testY + size.y <= screenH;
+        };
+
+        bool ok = false;
+        for (int guard = 0; guard < 96; guard++)          // try downward first
+        {
+            if (free(y)) { ok = true; break; }
+            y += step;
+            if (y + size.y > screenH) break;
+        }
+        if (!ok)                                          // then upward
+        {
+            y = startY;
+            for (int guard = 0; guard < 96; guard++)
+            {
+                y -= step;
+                if (y < 0.0f) break;
+                if (free(y)) { ok = true; break; }
+            }
+        }
+        if (!ok)                                          // never drop the label: keep it where it is
+        {
+            y = startY;
+            ok = true;
+        }
+
+        placed.push_back(ESP::WorldPlacedRect{ x - gap, y - gap, x + size.x + gap, y + size.y + gap });
+
+        ImGui::GetBackgroundDrawList()->AddRectFilled(
+            ImVec2(x - 3.0f, y - 1.0f), ImVec2(x + size.x + 3.0f, y + size.y + 1.0f),
+            IM_COL32(0, 0, 0, 70), 2.0f);
+        RenderESPText(ImVec2(x + size.x * 0.5f, y), label.color, label.outline, label.text, true, false);
+    }
+
+    ImGui::PopFont();
+}
+
 void RenderWatermark()
 {
     if (!G::watermark)
@@ -412,6 +608,16 @@ void RenderTabESP()
             ImGui::ColorEdit4(("##Color" + name).c_str(), (float*)&itemSetting->renderColor, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel);
             itemSetting->outlineColor.w = itemSetting->renderColor.w;
         }
+
+        ImGui::Separator();
+        ImGui::Checkbox("Stack overlapping labels", &G::worldStackEnabled);
+        ImGui::SliderFloat("Near radius (m)", &G::worldNearRadius, 0.0f, 100.0f, "%.1f");
+        ImGui::SliderInt("Label gap (px)", &G::worldLabelGap, 0, 12);
+        ImGui::SliderInt("Align X (px)", &G::worldLabelAlignPx, 0, 120);
+        {
+            const char* alignModes[3] = { "Left", "Center", "Right" };
+            ImGui::Combo("Text align", &G::worldLabelAlign, alignModes, 3);
+        }
     }
     
     if (ImGui::CollapsingHeader(I18N::T("esp_enemy")))
@@ -707,7 +913,7 @@ void RenderPickupItem(app::LG_PickupItem_Sync* pickupItem, app::pPickupItemState
                 + std::to_string(llround(distance)) + "m]";
             ImU32 color = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 0.0f, 1.0f));
             ImU32 outlineColor = ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
-            RenderESPText(w2sPos, color, outlineColor, espStr);
+            QueueWorldLabel(w2sPos, distance, itemCode.c_str(), espStr, color, outlineColor);
         }
         return;
     }
@@ -725,7 +931,7 @@ void RenderPickupItem(app::LG_PickupItem_Sync* pickupItem, app::pPickupItemState
 
     ImU32 color = ImGui::GetColorU32(espItemSetting->renderColor);
     ImU32 outlineColor = ImGui::GetColorU32(espItemSetting->outlineColor);
-    RenderESPText(w2sPos, color, outlineColor, espStr);
+    QueueWorldLabel(w2sPos, distance, itemCode.c_str(), espStr, color, outlineColor);
 }
 
 void RenderWorldItems()
@@ -859,7 +1065,7 @@ void RenderTerminals()
 
         ImU32 color = ImGui::GetColorU32(espTerminalSetting->renderColor);
         ImU32 outlineColor = ImGui::GetColorU32(espTerminalSetting->outlineColor);
-        RenderESPText(w2sPos, color, outlineColor, espStr);
+        QueueWorldLabel(w2sPos, (*it).distance, "Terminal", espStr, color, outlineColor);
     }
     G::worldTerminalsMtx.unlock();
 }
@@ -887,7 +1093,7 @@ void RenderHSUs()
 
         ImU32 color = ImGui::GetColorU32(espHSUSetting->renderColor);
         ImU32 outlineColor = ImGui::GetColorU32(espHSUSetting->outlineColor);
-        RenderESPText(w2sPos, color, outlineColor, espStr);
+        QueueWorldLabel(w2sPos, (*it).distance, "HSU", espStr, color, outlineColor);
     }
     G::worldHSUMtx.unlock();
 }
@@ -915,7 +1121,7 @@ void RenderBulkheads()
 
         ImU32 color = ImGui::GetColorU32(espBulkheadSetting->renderColor);
         ImU32 outlineColor = ImGui::GetColorU32(espBulkheadSetting->outlineColor);
-        RenderESPText(w2sPos, color, outlineColor, espStr);
+        QueueWorldLabel(w2sPos, (*it).distance, "Bulkhead", espStr, color, outlineColor);
     }
     G::worldBulkheadMtx.unlock();
 }
@@ -971,7 +1177,7 @@ void RenderGenerators()
                 espStr += " (OBJ)";
             espStr += " [" + std::to_string(llround(distance)) + "m]";
 
-            RenderESPText(w2sPos, color, outlineColor, espStr);
+            QueueWorldLabel(w2sPos, distance, "Generator", espStr, color, outlineColor);
         }
     }
     // Standalone generators (no cluster wrapper) - a level can use either shape.
@@ -1004,7 +1210,7 @@ void RenderGenerators()
             espStr += " (OBJ)";
         espStr += " [" + std::to_string(llround(distance)) + "m]";
 
-        RenderESPText(w2sPos, color, outlineColor, espStr);
+        QueueWorldLabel(w2sPos, distance, "Generator", espStr, color, outlineColor);
     }
 
     G::worldGeneratorMtx.unlock();
@@ -1012,6 +1218,9 @@ void RenderGenerators()
 
 void RenderWorldESP()
 {
+    ESP::worldStackItems.clear();
+    ESP::worldPlacedRects.clear();
+
     RenderWorldItems();
     RenderResourcePacks();
     RenderArtifacts();
@@ -1023,6 +1232,8 @@ void RenderWorldESP()
 
     RenderBulkheads();
     RenderGenerators();
+
+    RenderWorldLabelStack();
 }
 
 void DrawBone(ImU32 color, Enemy::EnemyInfo* info, app::HumanBodyBones__Enum startBone, app::HumanBodyBones__Enum endBone, float thickness)

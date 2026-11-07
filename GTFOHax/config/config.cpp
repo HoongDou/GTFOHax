@@ -242,6 +242,11 @@ void Config::Save()
             {"UnloadKey", G::unloadKey},
             {"Watermark", G::watermark},
             {"WatermarkCorner", G::watermarkCorner},
+            {"WorldStackEnabled", G::worldStackEnabled},
+            {"WorldNearRadius", G::worldNearRadius},
+            {"WorldLabelGap", G::worldLabelGap},
+            {"WorldLabelAlignPx", G::worldLabelAlignPx},
+            {"WorldLabelAlign", G::worldLabelAlign},
 
 
             {"GodmodeToggleKey", Player::godmodeToggleKey},
@@ -313,6 +318,11 @@ void Config::Load()
         JSON_GET("UnloadKey", G::unloadKey);
         JSON_GET("Watermark", G::watermark);
         JSON_GET("WatermarkCorner", G::watermarkCorner);
+        JSON_GET("WorldStackEnabled", G::worldStackEnabled);
+        JSON_GET("WorldNearRadius", G::worldNearRadius);
+        JSON_GET("WorldLabelGap", G::worldLabelGap);
+        JSON_GET("WorldLabelAlignPx", G::worldLabelAlignPx);
+        JSON_GET("WorldLabelAlign", G::worldLabelAlign);
 
 
         JSON_GET("GodmodeToggleKey", Player::godmodeToggleKey);

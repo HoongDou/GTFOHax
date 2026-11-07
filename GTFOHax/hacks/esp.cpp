@@ -34,7 +34,9 @@ namespace ESP
     std::vector<WorldBulkheadDC> worldBulkheadDCs;
     std::vector<WorldTerminalItem> worldTerminals;
     std::vector<WorldGeneratorClusterRef> worldGeneratorClusters;
-    std::vector<WorldGeneratorCoreRef> worldGenerators;
+    std::vector<WorldGeneratorCoreRef> worldGenerators;
+    std::vector<WorldStackItem> worldStackItems;
+    std::vector<WorldPlacedRect> worldPlacedRects;
 
     bool GetGeneratorPosition(app::LG_PowerGeneratorCluster* cluster, app::LG_PowerGenerator_Core* generator, int index, app::Vector3& out)
     {

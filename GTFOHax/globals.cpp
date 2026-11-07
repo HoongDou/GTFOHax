@@ -37,6 +37,12 @@ namespace G {
     bool watermark = false;
     int watermarkCorner = 0;
 
+    bool worldStackEnabled = true;
+    float worldNearRadius = 10.0f;
+    int worldLabelGap = 2;
+    int worldLabelAlignPx = 24;
+    int worldLabelAlign = 0;
+
     // ESP Diagnostic
     bool espDiagnostic = false;
 
