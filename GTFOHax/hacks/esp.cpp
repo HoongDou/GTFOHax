@@ -1684,6 +1684,7 @@ namespace ESP
         {
             needed = nullptr; requirement = {};
             mainPoints.clear(); prepPoints.clear();
+            alarmInfo.clear();
             doors = locked = 0;
             if (dimensionChanged) { mainLabel.clear(); prepLabel.clear(); optionalDC = nullptr; }
         }
@@ -1740,7 +1741,7 @@ namespace ESP
                     if (t.label == "Exit" && t.hasNode) { chosen = &t; break; }
             if (!chosen)
             {
-                mainPoints.clear(); prepPoints.clear(); mainLabel.clear(); prepLabel.clear(); needed = nullptr; requirement = {};
+                mainPoints.clear(); prepPoints.clear(); mainLabel.clear(); prepLabel.clear(); needed = nullptr; requirement = {}; alarmInfo.clear();
                 doors = locked = 0;
             }
             else
@@ -1827,8 +1828,8 @@ namespace ESP
         {
             optionalPoll = now;
             std::vector<app::Vector3> optionalPoints; std::string optionalLabel;
-            if (ResolveNearbyBulkhead(dimension, playerNode, optionalDC, optionalPoints, optionalLabel))
-            { prepPoints = std::move(optionalPoints); prepLabel = optionalLabel; }
+            ResolveNearbyBulkhead(dimension, playerNode, optionalDC, optionalPoints, optionalLabel);
+            prepPoints = std::move(optionalPoints); prepLabel = optionalLabel;
         }
         if (!playerNode && now - validPathStamp > 750)
         {
