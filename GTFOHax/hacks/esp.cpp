@@ -192,7 +192,7 @@ namespace ESP
 
     static const char* kGameNamespaces[] = {
         "", "GameData", "LevelGeneration", "Globals", "Gear", "ItemSetup",
-        "Enemies", "Player", "AIGraph", "SNetwork", "Localization", "AssetShards"
+        "Enemies", "Player", "AIGraph", "SNetwork", "Localization", "AssetShards", "UnityEngine.AI"
     };
 
     static Il2CppClass* FindGameClass(const char* name, std::string& log)
@@ -534,9 +534,12 @@ namespace ESP
 
             if (playerNodeOk)
             {
-                app::AIG_CourseNode* node = nullptr;
-                for (float sample : { 8.0f, 20.0f, 40.0f })
+                app::AIG_CourseNode* node = identity
+                    ? reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(reinterpret_cast<void*>(identity), "<SpawnNode>k__BackingField")) : nullptr;
+                if (!node && identity) node = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(reinterpret_cast<void*>(identity), "m_courseNode"));
+                for (float sample : { 2.0f, 4.0f })
                 {
+                    if (node) break;
                     if (app::AIG_CourseNode_TryGetCourseNode(dimension, position, sample, &node, NULL) && node)
                         break;
                     node = nullptr;
@@ -1229,6 +1232,56 @@ namespace ESP
         return routeTo(r.approach, r.puzzle ? "Door scan" : "Door (key carried)", nullptr);
     }
 
+    // Cache a rooted managed path; reuse it only from the game thread.
+    static bool AppendWalkPath(const app::Vector3& from, const app::Vector3& to, std::vector<app::Vector3>& points)
+    {
+        using NewObject = Il2CppObject* (*)(Il2CppClass*);
+        using NewHandle = uint32_t (*)(Il2CppObject*, bool);
+        using GetHandle = Il2CppObject* (*)(uint32_t);
+        static auto module = GetModuleHandleW(L"GameAssembly.dll");
+        static auto allocate = reinterpret_cast<NewObject>(GetProcAddress(module, "il2cpp_object_new"));
+        static auto root = reinterpret_cast<NewHandle>(GetProcAddress(module, "il2cpp_gchandle_new"));
+        static auto target = reinterpret_cast<GetHandle>(GetProcAddress(module, "il2cpp_gchandle_get_target"));
+        static uint32_t handle = 0;
+        if (!allocate || !root || !target) return false;
+        if (!handle)
+        {
+            std::string log;
+            auto klass = FindGameClass("NavMeshPath", log);
+            if (!klass) return false;
+            auto object = allocate(klass);
+            if (!object) return false;
+            app::NavMeshPath__ctor(reinterpret_cast<app::NavMeshPath*>(object), NULL);
+            handle = root(object, false);
+        }
+        auto path = reinterpret_cast<app::NavMeshPath*>(target(handle));
+        app::NavMeshHit start{}, goal{};
+        if (!path || !app::NavMesh_SamplePosition(from, &start, 1.5f, -1, NULL)
+            || !app::NavMesh_SamplePosition(to, &goal, 1.5f, -1, NULL)) return false;
+        if (fabsf(start.m_Position.y - from.y) > 1.25f || fabsf(goal.m_Position.y - to.y) > 1.25f) return false;
+        if (!app::NavMesh_CalculatePath(start.m_Position, goal.m_Position, -1, path, NULL)
+            || static_cast<int>(app::NavMeshPath_get_status(path, NULL)) != 0) return false;
+        auto corners = app::NavMeshPath_get_corners(path, NULL);
+        if (!corners || corners->max_length < 2 || corners->max_length > 4096) return false;
+        for (size_t i = 0; i < corners->max_length; ++i)
+            if (points.empty() || Distance3(points.back(), corners->vector[i]) > 0.05f)
+                points.push_back(corners->vector[i]);
+        return true;
+    }
+
+    static void RefineWalkPolyline(std::vector<app::Vector3>& points)
+    {
+        if (points.size() < 2) return;
+        std::vector<app::Vector3> refined{points.front()};
+        for (size_t i = 1; i < points.size(); ++i)
+        {
+            if (!AppendWalkPath(refined.back(), points[i], refined))
+                break; // Keep only proven walkable prefix, never invent a line across a wall.
+        }
+        if (refined.size() < 2) refined.clear();
+        points = std::move(refined);
+    }
+
     // Same shape as the main route: player -> portal doorways -> node centres -> the object itself.
     static bool BuildPrepPath(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* fromNode,
                               const app::Vector3& targetPos, std::vector<app::Vector3>& outPoints, float& outLength,
@@ -1272,6 +1325,8 @@ namespace ESP
                 outPoints.push_back(app::AIG_CourseNode_get_Position(chain[k], NULL));
         }
         outPoints.push_back(targetPos);
+        RefineWalkPolyline(outPoints);
+        if (outPoints.size() < 2 || Distance3(outPoints.back(), targetPos) > 2.0f) return false;
 
         for (size_t k = 1; k < outPoints.size(); k++)
             outLength += Distance3(outPoints[k - 1], outPoints[k]);
@@ -1634,6 +1689,7 @@ namespace ESP
                         }
                     }
                     next.push_back(chosen->position);
+                    RefineWalkPolyline(next);
                     // Preserve a consumed leading doorway when an otherwise identical route is rebuilt.
                     if (mainPoints.size() >= 2 && next.size() > mainPoints.size()
                         && Distance3(next.back(), mainPoints.back()) < 0.1f
