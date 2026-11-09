@@ -1108,6 +1108,103 @@ namespace ESP
         return KeyLocation::NotObserved;
     }
 
+    struct PrepRequirement
+    {
+        void* portal = nullptr;
+        app::Vector3 approach{};
+        uint32_t key = 0;
+        app::LG_PowerGenerator_Core* generator = nullptr;
+        app::LG_BulkheadDoorController_Core* controller = nullptr;
+        bool puzzle = false;
+    };
+
+    static PrepRequirement ReadPrepRequirement(void* portal, const app::Vector3& approach)
+    {
+        PrepRequirement r;
+        if (ClassifyPortal(portal) != DoorRouteState::Prerequisite) return r;
+        r.portal = portal; r.approach = approach;
+        uint32_t bulkheadKey = 0;
+        ReadDoorLockRequirement(portal, r.key, bulkheadKey, r.puzzle, &r.controller);
+        if (!r.key) r.key = bulkheadKey;
+        r.generator = NeededGeneratorForPortal(portal);
+        return r;
+    }
+
+    static bool ResolvePrep(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* from,
+        const PrepRequirement& r, const std::vector<NavTarget>& targets,
+        std::vector<app::Vector3>& points, std::string& label, std::unordered_set<void*>& visiting, int depth = 0)
+    {
+        if (!r.portal || depth >= 8 || !visiting.insert(r.portal).second) return false;
+        // Each recursive branch releases its portal; sibling CELL candidates may share prerequisites.
+        struct Release { std::unordered_set<void*>& set; void* p; ~Release() { set.erase(p); } } release{visiting, r.portal};
+        auto routeTo = [&](const app::Vector3& pos, const std::string& name, app::AIG_CourseNode* known) {
+            app::AIG_CourseNode* node = known;
+            if (!node)
+                for (float sample : {8.0f,20.0f,40.0f})
+                    if (app::AIG_CourseNode_TryGetCourseNode(dimension, pos, sample, &node, NULL) && node) break;
+            if (!node) return false;
+            std::vector<app::AIG_CourseNode*> chain;
+            std::vector<void*> portals;
+            float cost = 0;
+            if (!FindCoursePath(from, node, chain, cost, &portals)) return false;
+            for (size_t i = 1; i < portals.size(); ++i)
+            {
+                const auto state = ClassifyPortal(portals[i]);
+                if (state == DoorRouteState::Unknown) return false;
+                if (state == DoorRouteState::Prerequisite)
+                {
+                    const auto approach = app::AIG_CourseNode_get_Position(chain[i-1], NULL);
+                    return ResolvePrep(dimension, from, ReadPrepRequirement(portals[i], approach),
+                        targets, points, label, visiting, depth + 1);
+                }
+            }
+            float length = 0;
+            if (!BuildPrepPath(dimension, from, pos, points, length, node)) return false;
+            label = name; return true;
+        };
+        if (r.key)
+        {
+            app::Vector3 pos{}; std::string name;
+            const auto state = FindWorldKeyById(r.key, pos, name);
+            if (state == KeyLocation::NotObserved) { label = "Waiting for key data"; return false; }
+            if (state == KeyLocation::OnGround) return routeTo(pos, name, nullptr);
+            // The key is carried; continue at the exact controller or this side of the door.
+        }
+        if (r.controller)
+        {
+            if (!IsUnityObjectAlive(r.controller)) return false;
+            auto terminal = reinterpret_cast<app::LG_GenericTerminalItem*>(r.controller->fields.m_terminalItem);
+            if (!terminal || !IsUnityObjectAlive(terminal)) return false;
+            const auto pos = app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminal, NULL);
+            return routeTo(pos, r.key ? "Bulkhead DC (insert key)" : "Bulkhead DC (scan)", nullptr);
+        }
+        if (r.generator && GeneratorNeedsPower(r.generator))
+        {
+            bool carried = false;
+            for (const auto& t : targets) if (t.isCell && t.held && !t.solved) carried = true;
+            if (carried)
+            {
+                app::Vector3 pos{};
+                return GetGeneratorCorePosition(r.generator, pos) && routeTo(pos, "Generator (door)", nullptr);
+            }
+            const NavTarget* best = nullptr;
+            int bestClass = 3; float bestCost = FLT_MAX;
+            for (const auto& t : targets)
+            {
+                if (!t.isCell || t.solved || t.held || !t.node) continue;
+                std::vector<app::AIG_CourseNode*> chain; float cost = 0;
+                int category = 0;
+                if (!FindCoursePath(from, t.node, chain, cost, nullptr, nullptr, true))
+                { category = 1; if (!FindCoursePath(from, t.node, chain, cost)) continue; }
+                cost += Distance3(t.position, app::AIG_CourseNode_get_Position(t.node, NULL));
+                if (category < bestClass || (category == bestClass && cost < bestCost))
+                { best = &t; bestCost = cost; bestClass = category; }
+            }
+            return best && routeTo(best->position, best->label, best->node);
+        }
+        return routeTo(r.approach, r.puzzle ? "Door scan" : "Door (key carried)", nullptr);
+    }
+
     // Same shape as the main route: player -> portal doorways -> node centres -> the object itself.
     static bool BuildPrepPath(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* fromNode,
                               const app::Vector3& targetPos, std::vector<app::Vector3>& outPoints, float& outLength,
@@ -1390,10 +1487,9 @@ namespace ESP
         static void* owner = nullptr;
         static int doors = 0, locked = 0;
         // Door on the current route that still needs something before it opens.
-        uint32_t routeKeyId = 0, routeBulkheadKeyId = 0;
-        app::LG_BulkheadDoorController_Core* routeBulkheadDC = nullptr;
-        bool routePuzzle = false;
-        app::Vector3 routeDoorPos{ 0.0f, 0.0f, 0.0f };
+        static PrepRequirement requirement;
+        static ULONGLONG prepPoll = 0;
+        static ULONGLONG prepFingerprint = 0;
         const bool dimensionChanged = dimension != lastDimension || owner != G::localPlayer
             || selectedLayer != navSelectedLayer;
         selectedLayer = navSelectedLayer;
@@ -1422,7 +1518,7 @@ namespace ESP
             || (invalid && now - retryStamp >= 100);
         if (dimensionChanged || (invalid && playerNode))
         {
-            needed = nullptr;
+            needed = nullptr; requirement = {};
             mainPoints.clear(); prepPoints.clear();
             doors = locked = 0;
             if (dimensionChanged) { mainLabel.clear(); prepLabel.clear(); }
@@ -1475,7 +1571,7 @@ namespace ESP
             else
             {
                 const bool changed = !same(*chosen, mainIdentity, mainLabel);
-                if (changed || powered) { needed = nullptr; prepIdentity = 0; }
+                if (changed || powered) { needed = nullptr; requirement = {}; prepIdentity = 0; }
                 mainLabel = chosen->label; mainIdentity = chosen->identity;
                 auto targetNode = chosen->node;
                 std::vector<app::AIG_CourseNode*> chain;
@@ -1497,12 +1593,10 @@ namespace ESP
                         bool breakable = true;
                         const int status = DoorStatusOf(portal, breakable);
                         if (status >= 0) { ++doors; if (!DoorStatusIsPassable(status)) ++locked; }
-                        if (!needed) needed = NeededGeneratorForPortal(portal);
-                        if (!routeKeyId && !routeBulkheadKeyId && !routePuzzle)
+                        if (!requirement.portal && ClassifyPortal(portal) == DoorRouteState::Prerequisite)
                         {
-                            ReadDoorLockRequirement(portal, routeKeyId, routeBulkheadKeyId, routePuzzle, &routeBulkheadDC);
-                            if (routeKeyId || routeBulkheadKeyId || routePuzzle)
-                                routeDoorPos = point;
+                            requirement = ReadPrepRequirement(portal, app::AIG_CourseNode_get_Position(chain[k-1], NULL));
+                            needed = requirement.generator;
                         }
                     }
                     next.push_back(chosen->position);
@@ -1521,104 +1615,32 @@ namespace ESP
                     doors = locked = 0;
                 }
 
-                if (routeKeyId || routeBulkheadKeyId)
-                {
-                    // Key card / bulkhead key: the prep route goes straight to the key. The cyan route is
-                    // untouched - it still points at the objective.
-                    const uint32_t neededId = routeKeyId ? routeKeyId : routeBulkheadKeyId;
-                    app::Vector3 keyPos{ 0.0f, 0.0f, 0.0f };
-                    std::string keyLabel;
-                    const auto keyLocation = FindWorldKeyById(neededId, keyPos, keyLabel);
-                    if (keyLocation == KeyLocation::Carried)
-                    {
-                        // Nobody can fetch it any more (already carried, or it never spawned): walk to the
-                        // door itself, which is the only remaining step.
-                        keyPos = routeDoorPos;
-                        if (routeBulkheadDC)
-                        {
-                            // The bulkhead controller is where the key actually goes, so aim there.
-                            app::Vector3 dcPos{ 0.0f, 0.0f, 0.0f };
-                            bool haveDc = false;
-                            {
-                                std::lock_guard<std::mutex> lk(G::worldBulkheadMtx);
-                                for (auto& dc : worldBulkheadDCs)
-                                {
-                                    if (dc.bulkheadDC != routeBulkheadDC)
-                                        continue;
-                                    dcPos = dc.position;
-                                    haveDc = true;
-                                    break;
-                                }
-                            }
-                            if (haveDc) { keyPos = dcPos; keyLabel = "Bulkhead DC"; }
-                            else { keyPos = routeDoorPos; keyLabel = "Bulkhead door"; }
-                        }
-                        else { keyPos = routeDoorPos; keyLabel = "Door (key carried)"; }
-                    }
 
-                    std::vector<app::Vector3> keyPoints;
-                    float keyLength = 0;
-                    if (keyLocation != KeyLocation::NotObserved
-                        && BuildPrepPath(dimension, playerNode, keyPos, keyPoints, keyLength))
-                    {
-                        if (prepPoints.size() >= 2 && keyPoints.size() > prepPoints.size()
-                            && Distance3(keyPoints.back(), prepPoints.back()) < 0.1f
-                            && Distance3(keyPoints[1], playerPos) < 2.0f)
-                            keyPoints.erase(keyPoints.begin() + 1);
-                        prepPoints = std::move(keyPoints);
-                        prepLabel = keyLabel;
-                        prepIdentity = neededId;
-                    }
-                    else { prepPoints.clear(); prepLabel.clear(); prepIdentity = 0; }
-                }
-                else if (GeneratorNeedsPower(needed))
-                {
-                    bool held = false;
-                    for (const auto& t : targets)
-                        if (t.isCell && t.held && !t.solved) held = true;
-                    std::vector<app::Vector3> bestPoints;
-                    float bestScore = FLT_MAX;
-                    const NavTarget* bestCell = nullptr;
-                    const NavTarget* oldCell = nullptr;
-                    std::vector<app::Vector3> oldPoints;
-                    float oldScore = FLT_MAX;
-                    if (!held)
-                    {
-                        for (const auto& t : targets)
-                        {
-                            if (!t.isCell || t.held || t.solved || !t.hasNode || !t.node)
-                                continue;
-                            float score = 0, length = 0;
-                            std::vector<app::Vector3> candidate;
-                            if (!BuildPrepPath(dimension, playerNode, t.position, candidate, length, t.node, &score))
-                                continue;
-                            score = t.node == playerNode ? Distance3(playerPos, t.position)
-                                : score + Distance3(playerPos, app::AIG_CourseNode_get_Position(playerNode, NULL))
-                                    + Distance3(t.position, app::AIG_CourseNode_get_Position(t.node, NULL));
-                            if (same(t, prepIdentity, prepLabel)) { oldCell = &t; oldScore = score; oldPoints = candidate; }
-                            if (score < bestScore) { bestCell = &t; bestScore = score; bestPoints = std::move(candidate); }
-                        }
-                        if (oldCell && oldScore <= bestScore * 1.1f + 2.0f)
-                        { bestCell = oldCell; bestPoints = std::move(oldPoints); }
-                    }
-                    if (held)
-                    {
-                        app::Vector3 pos;
-                        float length = 0;
-                        if (GetGeneratorCorePosition(needed, pos) && BuildPrepPath(dimension, playerNode, pos, bestPoints, length))
-                        { prepLabel = "Generator (door)"; prepIdentity = reinterpret_cast<uintptr_t>(needed); }
-                        else bestPoints.clear();
-                    }
-                    else if (bestCell) { prepLabel = bestCell->label; prepIdentity = bestCell->identity; }
-                    else { prepLabel.clear(); prepIdentity = 0; }
-                    if (prepPoints.size() >= 2 && bestPoints.size() > prepPoints.size()
-                        && Distance3(bestPoints.back(), prepPoints.back()) < 0.1f
-                        && Distance3(bestPoints[1], playerPos) < 2.0f)
-                        bestPoints.erase(bestPoints.begin() + 1);
-                    prepPoints = std::move(bestPoints);
-                }
-                else { needed = nullptr; prepPoints.clear(); prepLabel.clear(); prepIdentity = 0; }
             }
+        }
+        // Keep prerequisite identity across node changes; retire only the satisfied condition.
+        if (requirement.portal && ClassifyPortal(requirement.portal) != DoorRouteState::Prerequisite)
+        { requirement = {}; needed = nullptr; prepPoints.clear(); prepLabel.clear(); }
+        if (playerNode && now - prepPoll >= 100)
+        {
+            prepPoll = now;
+            ULONGLONG fingerprint = reinterpret_cast<uintptr_t>(requirement.portal);
+            for (const auto& t : targets)
+                if (t.isCell) fingerprint ^= (t.identity * 31) + (t.held ? 7 : 0) + (t.solved ? 13 : 0);
+            if (requirement.key)
+            {
+                app::Vector3 pos{}; std::string name;
+                fingerprint ^= static_cast<ULONGLONG>(FindWorldKeyById(requirement.key, pos, name)) << 4;
+            }
+            if (requirement.portal && (rebuild || fingerprint != prepFingerprint))
+            {
+                std::unordered_set<void*> visiting;
+                std::vector<app::Vector3> next; std::string label;
+                ResolvePrep(dimension, playerNode, requirement, targets, next, label, visiting);
+                prepPoints = std::move(next); prepLabel = label;
+                prepFingerprint = fingerprint;
+            }
+            else if (!requirement.portal) { prepPoints.clear(); prepLabel.clear(); }
         }
         if (!playerNode && now - validPathStamp > 750)
         {
