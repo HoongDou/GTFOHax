@@ -496,6 +496,8 @@ namespace ESP
     extern std::vector<app::Vector3> navPathPoints;
     extern std::string navPathLabel;
     extern float navPathLength;
+    extern int navPathDoors;
+    extern int navPathLockedDoors;
 
     // Rebuilds navPathPoints. Game thread only; throttled internally.
     void UpdateNavPath();

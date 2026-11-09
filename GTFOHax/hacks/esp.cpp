@@ -4,9 +4,17 @@
 #include <unordered_map>
 #include <functional>
 #include <algorithm>
+#include <queue>
 
 namespace ESP
 {
+    static app::AIG_CourseNode* PlayerCourseNode();   // defined with the field helpers below
+    static int32_t ListSizeOf(void* list);
+    static float   PortalCostMultiplier(void* portal);
+    static void*   ListItemOf(void* list, int32_t index);
+    static bool  FieldBoolOf(void* object, const char* fieldName);
+    static float Distance3(const app::Vector3& a, const app::Vector3& b);
+
     std::map<std::string, std::string> espItemsReverse;
 
     std::map<std::string, std::string> espItemsAliases = {
@@ -360,10 +368,29 @@ namespace ESP
             return;
 
         const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
-        app::AIG_CourseNode* playerNode = nullptr;
-        const bool playerNodeOk =
-            app::AIG_CourseNode_TryGetCourseNode(dimension, G::localPlayer->fields._.m_position, 8.0f, &playerNode, NULL)
-            && playerNode != nullptr;
+        app::AIG_CourseNode* playerNode = PlayerCourseNode();
+        const bool playerNodeOk = playerNode != nullptr;
+
+        // Injecting after the level has loaded means no *_Setup hook will ever fire, so every world
+        // list stays empty and the only "objective" is the exit marker. Fill them once, here, on the
+        // game thread - a handful of attempts, then give up so a level with nothing never loops.
+        {
+            size_t items = 0, carry = 0, hsu = 0;
+            { std::lock_guard<std::mutex> lk(G::worldItemsMtx);  items = worldItems.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldCarryMtx);  carry = worldCarryItems.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldHSUMtx);    hsu   = worldHSUItems.size(); }
+
+            static ULONGLONG s_lastAutoRescan = 0;
+            static int s_autoRescans = 0;
+            const ULONGLONG autoNow = GetTickCount64();
+            if (items == 0 && carry == 0 && hsu == 0 && s_autoRescans < 5 && autoNow - s_lastAutoRescan > 3000)
+            {
+                s_lastAutoRescan = autoNow;
+                s_autoRescans++;
+                il2cppi_log_write("AutoRescan: world lists empty, rebuilding (" + std::to_string(s_autoRescans) + "/5)");
+                Rescan();
+            }
+        }
 
         static app::AIG_CourseNode* s_lastPlayerNode = nullptr;
         static ULONGLONG s_lastRun = 0;
@@ -401,7 +428,13 @@ namespace ESP
             if (playerNodeOk)
             {
                 app::AIG_CourseNode* node = nullptr;
-                if (app::AIG_CourseNode_TryGetCourseNode(dimension, position, 8.0f, &node, NULL) && node)
+                for (float sample : { 8.0f, 20.0f, 40.0f })
+                {
+                    if (app::AIG_CourseNode_TryGetCourseNode(dimension, position, sample, &node, NULL) && node)
+                        break;
+                    node = nullptr;
+                }
+                if (node)
                 {
                     target.hasNode = true;
                     target.nodeDistance = app::AIG_CourseGraph_GetDistanceBetweenToNodes(playerNode, node, NULL);
@@ -418,7 +451,7 @@ namespace ESP
                     continue;
                 addTarget("HSU", il2cppi_to_string(item.hsuItem->fields.m_itemKey),
                     item.hsuItem->fields.m_serialNumber, item.position,
-                    item.hsuItem->fields._ObjectiveItemSolved_k__BackingField);
+                    FieldBoolOf(item.hsuItem, "_ObjectiveItemSolved_k__BackingField"));
             }
         }
 
@@ -426,11 +459,13 @@ namespace ESP
             std::lock_guard<std::mutex> lock(G::worldCarryMtx);
             for (auto& item : worldCarryItems)
             {
-                if (!item.alive() || !item.carryItem || !item.carryItem->fields.m_isWardenObjective)
+                // Carry items are what "retrieve the big items" objectives ask for; they are not
+                // always flagged with m_isWardenObjective, so list them all and use the solved flag.
+                if (!item.alive() || !item.carryItem)
                     continue;
                 addTarget("Carry", il2cppi_to_string(item.carryItem->fields.m_itemKey),
                     item.carryItem->fields.m_serialNumber, item.state.placement.position,
-                    item.carryItem->fields._ObjectiveItemSolved_k__BackingField);
+                    FieldBoolOf(item.carryItem, "_ObjectiveItemSolved_k__BackingField"));
             }
         }
 
@@ -452,7 +487,7 @@ namespace ESP
                         continue;
                     addTarget("Generator", il2cppi_to_string(generator->fields.m_itemKey),
                         generator->fields.m_serialNumber, position,
-                        generator->fields._ObjectiveItemSolved_k__BackingField);
+                        FieldBoolOf(generator, "_ObjectiveItemSolved_k__BackingField"));
                 }
             }
             for (auto& coreRef : worldGenerators)
@@ -465,7 +500,7 @@ namespace ESP
                     continue;
                 addTarget("Generator", il2cppi_to_string(core->fields.m_itemKey),
                     core->fields.m_serialNumber, position,
-                    core->fields._ObjectiveItemSolved_k__BackingField);
+                    FieldBoolOf(core, "_ObjectiveItemSolved_k__BackingField"));
             }
         }
 
@@ -498,14 +533,21 @@ namespace ESP
     }
 
     // ---- runtime field helpers: ask il2cpp for offsets instead of compiling them in ----
+    // il2cpp_class_get_field_from_name only looks at the given class, so inherited fields (Agent's
+    // <CourseNode>k__BackingField, ItemInLevel's m_courseNode, ...) have to be found by walking up.
     static FieldInfo* FieldOf(void* object, const char* fieldName)
     {
         if (!object)
             return nullptr;
         auto klass = il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(object));
-        if (!klass)
-            return nullptr;
-        return reinterpret_cast<FieldInfo*>(il2cpp_class_get_field_from_name(klass, fieldName));
+        for (int depth = 0; klass && depth < 12; depth++)
+        {
+            auto field = reinterpret_cast<FieldInfo*>(il2cpp_class_get_field_from_name(klass, fieldName));
+            if (field)
+                return field;
+            klass = il2cpp_class_get_parent(klass);
+        }
+        return nullptr;
     }
 
     static void* FieldPtrOf(void* object, const char* fieldName)
@@ -524,6 +566,258 @@ namespace ESP
             return 0;
         const size_t offset = il2cpp_field_get_offset(field);
         return *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(object) + offset);
+    }
+
+    // The player's live course node is a field on Agent (<CourseNode>k__BackingField, 0x70 in the
+    // current build). Sampling the world position instead snaps to a nearby large node - which is why
+    // a route anchored that way never moved away from the spawn area.
+    static app::AIG_CourseNode* PlayerCourseNode()
+    {
+        if (!G::localPlayer)
+            return nullptr;
+
+        const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
+        const app::Vector3 position = G::localPlayer->fields._.m_position;
+
+        app::AIG_CourseNode* sampled = nullptr;
+        for (float sample : { 8.0f, 20.0f, 40.0f })
+        {
+            if (app::AIG_CourseNode_TryGetCourseNode(dimension, position, sample, &sampled, NULL) && sampled)
+                break;
+            sampled = nullptr;
+        }
+
+        auto field = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(G::localPlayer, "<CourseNode>k__BackingField"));
+        if (!field)
+            field = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(G::localPlayer, "_CourseNode_k__BackingField"));
+
+        app::AIG_CourseNode* chosen = sampled;
+        if (field && sampled)
+        {
+            const float fieldDist = Distance3(app::AIG_CourseNode_get_Position(field, NULL), position);
+            const float sampledDist = Distance3(app::AIG_CourseNode_get_Position(sampled, NULL), position);
+            chosen = (fieldDist <= sampledDist) ? field : sampled;   // nearest wins
+        }
+        else if (field)
+            chosen = field;
+
+        static int s_logged = 0;
+        if (s_logged < 3)
+        {
+            s_logged++;
+            char line[256];
+            snprintf(line, sizeof(line), "NavNode: sampled=%d field=%d chosen=%s", sampled ? 1 : 0, field ? 1 : 0,
+                chosen == field ? "field" : (chosen == sampled ? "sampled" : "none"));
+            il2cppi_log_write(line);
+        }
+        return chosen;
+    }
+
+    // bool fields are one byte; reading them as int32 picks up padding garbage (which made every
+    // objective item look solved and pushed the route back to the exit).
+    static bool FieldBoolOf(void* object, const char* fieldName)
+    {
+        auto field = FieldOf(object, fieldName);
+        if (!field)
+            return false;
+        const size_t offset = il2cpp_field_get_offset(field);
+        return *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(object) + offset) != 0;
+    }
+
+    static float Distance3(const app::Vector3& a, const app::Vector3& b)
+    {
+        const float dx = a.x - b.x;
+        const float dy = a.y - b.y;
+        const float dz = a.z - b.z;
+        return sqrtf(dx * dx + dy * dy + dz * dz);
+    }
+
+    // Dijkstra over the course graph with each edge weighted by the distance between node centres.
+    // Breadth first search returned the fewest hops, which in GTFO's big nodes means a long detour -
+    // node centres can sit far from the corridor you actually walk.
+    static bool FindCoursePath(app::AIG_CourseNode* from, app::AIG_CourseNode* to,
+                               std::vector<app::AIG_CourseNode*>& outChain, float& outLength,
+                               std::vector<void*>* outPortals = nullptr,
+                               int* outVisited = nullptr)
+    {
+        if (!from || !to)
+            return false;
+
+        std::unordered_map<app::AIG_CourseNode*, float> dist;
+        std::unordered_map<app::AIG_CourseNode*, app::AIG_CourseNode*> parent;
+        std::unordered_map<app::AIG_CourseNode*, void*> parentPortal;
+        auto worse = [](const std::pair<float, app::AIG_CourseNode*>& a, const std::pair<float, app::AIG_CourseNode*>& b) {
+            return a.first > b.first;
+        };
+        std::priority_queue<std::pair<float, app::AIG_CourseNode*>,
+            std::vector<std::pair<float, app::AIG_CourseNode*>>, decltype(worse)> queue(worse);
+
+        dist[from] = 0.0f;
+        parent[from] = nullptr;
+        queue.push({ 0.0f, from });
+
+        int visited = 0;
+        bool found = (from == to);
+
+        while (!queue.empty() && !found && visited < 4096)
+        {
+            auto [cost, node] = queue.top();
+            queue.pop();
+            if (cost > dist[node])
+                continue;
+            visited++;
+
+            auto portals = FieldPtrOf(node, "m_portals");
+            const int32_t portalCount = ListSizeOf(portals);
+            const app::Vector3 nodePos = app::AIG_CourseNode_get_Position(node, NULL);
+
+            for (int32_t i = 0; i < portalCount && i < 64; i++)
+            {
+                auto portal = ListItemOf(portals, i);
+                if (!portal)
+                    continue;
+                auto nodeA = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(portal, "m_nodeA"));
+                auto nodeB = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(portal, "m_nodeB"));
+                if (!nodeA || !nodeB)
+                    continue;
+                app::AIG_CourseNode* other = (nodeA == node) ? nodeB : nodeA;
+                if (other == node)
+                    continue;
+
+                // Closed doors are a soft penalty: breakable ones 1.5x, security 3x, unopenable 6x.
+                const float weight = Distance3(nodePos, app::AIG_CourseNode_get_Position(other, NULL))
+                                   * PortalCostMultiplier(portal);
+                const float next = cost + weight;
+
+                auto it = dist.find(other);
+                if (it == dist.end() || next < it->second)
+                {
+                    dist[other] = next;
+                    parent[other] = node;
+                    parentPortal[other] = portal;
+                    queue.push({ next, other });
+                    if (other == to)
+                        found = true;
+                }
+            }
+        }
+
+        if (outVisited)
+            *outVisited = visited;
+        if (!found)
+            return false;
+
+        outChain.clear();
+        for (auto* walk = to; walk; walk = parent[walk])
+        {
+            outChain.push_back(walk);
+            if (walk == from)
+                break;
+        }
+        std::reverse(outChain.begin(), outChain.end());
+        outLength = dist[to];
+
+        if (outPortals)
+        {
+            outPortals->clear();
+            outPortals->push_back(nullptr);
+            for (size_t i = 1; i < outChain.size(); i++)
+            {
+                auto it = parentPortal.find(outChain[i]);
+                outPortals->push_back(it == parentPortal.end() ? nullptr : it->second);
+            }
+        }
+        return true;
+    }
+
+    static bool FieldByteOf(void* object, const char* fieldName, uint8_t& out)
+    {
+        auto field = FieldOf(object, fieldName);
+        if (!field)
+            return false;
+        const size_t offset = il2cpp_field_get_offset(field);
+        out = *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(object) + offset);
+        return true;
+    }
+
+    // Soft door cost. eLG_DoorType: 0 None, 1 Weak (breakable), 2 Security, 3 Apex.
+    // eDoorStatus: 0 None, 1 Closed, 2 Closed_BrokenCantOpen, 3..7 locked variants,
+    //              8 ChainedPuzzleActivated, 9 Unlocked, 10 Open, 11 Destroyed,
+    //              12 GluedMax, 13 TryOpenStuckInGlue, 14 TryOpenStuckBroken, 15 BulkheadDC.
+    // A closed breakable door is a 1.5x detour cost, a closed security door 3x, and the statuses
+    // that need a key/puzzle we cannot solve are 6x - still routable, just strongly discouraged.
+    // Returns the door status for a portal, or -1 when there is no door object.
+    // Breakability comes from the implementing class: only LG_WeakDoor / LG_SecurityDoor exist.
+    static int DoorStatusOf(void* portal, bool& breakable)
+    {
+        breakable = true;
+        if (!portal)
+            return -1;
+
+        auto door = FieldPtrOf(portal, "m_door");
+        if (door)
+        {
+            auto klass = il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(door));
+            const char* className = klass ? il2cpp_class_get_name(klass) : nullptr;
+            if (className && std::strstr(className, "Security"))
+                breakable = false;
+
+            uint8_t value = 0;
+            if (FieldByteOf(door, "m_lastStatus", value))
+                return value;
+            if (FieldByteOf(door, "m_currentStatus", value))
+                return value;
+            if (FieldBoolOf(door, "IsOpen"))
+                return 10;
+            return 1;
+        }
+
+        auto gate = FieldPtrOf(portal, "m_gate");
+        if (gate)
+        {
+            uint8_t value = 0;
+            if (FieldByteOf(gate, "doorStatus", value))
+                return value;
+            return 1;
+        }
+
+        return FieldBoolOf(portal, "m_hasGate") ? 1 : -1;
+    }
+
+    static bool DoorStatusIsPassable(int status)
+    {
+        return status <= 0 || status == 9 || status == 10 || status == 11;
+    }
+
+    // The key card requirement is deliberately NOT assumed away: a key can sit on a teammate we have
+    // not tested with, so a key-locked door only costs as much as a security door. Only the states
+    // that cannot be opened by walking up to them keep the heavy penalty.
+    static bool DoorStatusNeedsKey(int status)
+    {
+        return status == 3 || status == 4 || status == 5 || status == 6 || status == 7;
+    }
+
+    static float PortalCostMultiplier(void* portal)
+    {
+        bool breakable = true;
+        const int status = DoorStatusOf(portal, breakable);
+        if (status < 0 || DoorStatusIsPassable(status))
+            return 1.0f;
+        if (status == 2 || status == 15)          // broken shut / bulkhead controller
+            return 6.0f;
+        if (DoorStatusNeedsKey(status))
+            return 3.0f;                          // may be opened from a teammate's key
+        return breakable ? 1.5f : 3.0f;
+    }
+
+    static bool FieldVector3Of(void* object, const char* fieldName, app::Vector3& out)
+    {
+        auto field = FieldOf(object, fieldName);
+        if (!field)
+            return false;
+        const size_t offset = il2cpp_field_get_offset(field);
+        out = *reinterpret_cast<app::Vector3*>(reinterpret_cast<uint8_t*>(object) + offset);
+        return true;
     }
 
     static int32_t ListSizeOf(void* list)
@@ -730,6 +1024,8 @@ namespace ESP
     std::vector<app::Vector3> navPathPoints;
     std::string navPathLabel;
     float navPathLength = 0.0f;
+    int navPathDoors = 0;
+    int navPathLockedDoors = 0;
 
     // Dijkstra is overkill here: the course graph is small and unweighted in hops, so a breadth first
     // walk from the player node with the real segment lengths summed afterwards is both cheaper and
@@ -753,10 +1049,13 @@ namespace ESP
         }
 
         // Pick the closest unsolved objective that resolved to a node; fall back to the exit.
+        // Exit competes with a distance of 0 while the player is still in the elevator, so it always
+        // won "closest target". Pick objective items first and only fall back to the exit once nothing
+        // objective is left undone (which is also the real game flow).
         const NavTarget* chosen = nullptr;
         for (const auto& target : targets)
         {
-            if (target.solved || !target.hasNode)
+            if (target.label == "Exit" || target.solved || !target.hasNode)
                 continue;
             if (!chosen || target.nodeDistance < chosen->nodeDistance)
                 chosen = &target;
@@ -769,8 +1068,34 @@ namespace ESP
                 chosen = &*it;
         }
 
+        // One line per change: what the chooser saw, so "only Exit" explains itself.
+        {
+            static std::string s_lastCandidates;
+            std::string summary = "NavCandidates: n=" + std::to_string(targets.size());
+            int shown = 0;
+            for (const auto& target : targets)
+            {
+                if (shown++ >= 6)
+                    break;
+                summary += " [" + target.label + (target.solved ? " done" : " open") +
+                           (target.hasNode ? " d=" + std::to_string(target.nodeDistance) : " nonode") + "]";
+            }
+            if (summary != s_lastCandidates)
+            {
+                s_lastCandidates = summary;
+                il2cppi_log_write(summary);
+            }
+        }
+
         if (!chosen)
         {
+            static ULONGLONG s_lastNoTargetLog = 0;
+            const ULONGLONG noTargetNow = GetTickCount64();
+            if (noTargetNow - s_lastNoTargetLog > 2000)
+            {
+                s_lastNoTargetLog = noTargetNow;
+                il2cppi_log_write("NavPathDebug: no target chosen (candidates=" + std::to_string(targets.size()) + ")");
+            }
             std::lock_guard<std::mutex> lock(G::navMtx);
             navPathPoints.clear();
             navPathLabel.clear();
@@ -779,13 +1104,7 @@ namespace ESP
         }
 
         const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
-        app::AIG_CourseNode* playerNode = nullptr;
-        for (float sample : { 8.0f, 20.0f, 40.0f })
-        {
-            if (app::AIG_CourseNode_TryGetCourseNode(dimension, G::localPlayer->fields._.m_position, sample, &playerNode, NULL) && playerNode)
-                break;
-            playerNode = nullptr;
-        }
+        app::AIG_CourseNode* playerNode = PlayerCourseNode();
 
         app::AIG_CourseNode* targetNode = nullptr;
         for (float sample : { 8.0f, 20.0f, 40.0f })
@@ -795,87 +1114,83 @@ namespace ESP
             targetNode = nullptr;
         }
 
+
         std::vector<app::Vector3> points;
         float length = 0.0f;
+        int pathNodes = 0;
+        float pathCost = 0.0f;
+        int doorsOnPath = 0;
+        int lockedOnPath = 0;
 
         if (playerNode && targetNode)
         {
-            std::unordered_map<app::AIG_CourseNode*, app::AIG_CourseNode*> parent;
-            std::vector<app::AIG_CourseNode*> frontier{ playerNode };
-            parent[playerNode] = nullptr;
-            bool found = (playerNode == targetNode);
-
-            for (int level = 0; level < 64 && !found && !frontier.empty(); level++)
+            std::vector<app::AIG_CourseNode*> chain;
+            std::vector<void*> portals;
+            int visited = 0;
+            if (FindCoursePath(playerNode, targetNode, chain, pathCost, &portals, &visited))
             {
-                std::vector<app::AIG_CourseNode*> next;
-                for (auto* node : frontier)
+                pathNodes = static_cast<int>(chain.size());
+
+                // Build the polyline through the portal that each hop actually uses: a portal sits at
+                // the doorway / chokepoint between two nodes, which is far closer to the real walk
+                // than the node centre. Node centres are then only used as a coarse anchor.
+                points.push_back(G::localPlayer->fields._.m_position);
+                for (size_t k = 0; k < chain.size(); k++)
                 {
-                    auto portals = FieldPtrOf(node, "m_portals");
-                    const int32_t portalCount = ListSizeOf(portals);
-                    for (int32_t i = 0; i < portalCount && i < 64; i++)
+                    if (k > 0 && portals.size() > k && portals[k])
                     {
-                        auto portal = ListItemOf(portals, i);
-                        if (!portal)
-                            continue;
-                        auto nodeA = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(portal, "m_nodeA"));
-                        auto nodeB = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(portal, "m_nodeB"));
-                        if (!nodeA || !nodeB)
-                            continue;
-                        app::AIG_CourseNode* other = (nodeA == node) ? nodeB : nodeA;
-                        if (other == node || parent.find(other) != parent.end())
-                            continue;
-                        parent[other] = node;
-                        if (other == targetNode) { found = true; break; }
-                        next.push_back(other);
+                        app::Vector3 portalPos;
+                        if (FieldBoolOf(portals[k], "m_hasPosition") && FieldVector3Of(portals[k], "m_position", portalPos))
+                            points.push_back(portalPos);
                     }
-                    if (found)
-                        break;
+                    points.push_back(app::AIG_CourseNode_get_Position(chain[k], NULL));
                 }
-                frontier.swap(next);
-            }
-
-            if (found)
-            {
-                // Walk back to the player, then reverse so points run player -> target.
-                std::vector<app::AIG_CourseNode*> chain;
-                app::AIG_CourseNode* walk = targetNode;
-                while (walk && chain.size() < 256)
-                {
-                    chain.push_back(walk);
-                    if (walk == playerNode)
-                        break;
-                    walk = parent[walk];
-                }
-                std::reverse(chain.begin(), chain.end());
-
-                for (auto* node : chain)
-                    points.push_back(app::AIG_CourseNode_get_Position(node, NULL));
-                // End exactly on the objective, not on its node centre.
                 points.push_back(chosen->position);
 
-                for (size_t i = 1; i < points.size(); i++)
+                for (size_t k = 1; k < points.size(); k++)
+                    length += Distance3(points[k - 1], points[k]);
+
+                // Doors on the chosen route, so a locked one is visible before walking into it.
+                doorsOnPath = 0;
+                lockedOnPath = 0;
+                for (size_t k = 1; k < portals.size(); k++)
                 {
-                    const float dx = points[i].x - points[i - 1].x;
-                    const float dy = points[i].y - points[i - 1].y;
-                    const float dz = points[i].z - points[i - 1].z;
-                    length += sqrtf(dx * dx + dy * dy + dz * dz);
+                    bool breakable = true;
+                    const int status = DoorStatusOf(portals[k], breakable);
+                    if (status < 0)
+                        continue;
+                    doorsOnPath++;
+                    if (!DoorStatusIsPassable(status))
+                        lockedOnPath++;
                 }
             }
         }
 
-        if (chosen->label != s_lastLabel || (!points.empty() && points.size() != navPathPoints.size()))
+        // Unconditional, throttled stage log: shows exactly where a route stops being built.
         {
-            s_lastLabel = chosen->label;
-            char buffer[256];
-            snprintf(buffer, sizeof(buffer), "NavPath: target=%s points=%zu len=%.1fm",
-                chosen->label.c_str(), points.size(), length);
-            il2cppi_log_write(buffer);
+            static ULONGLONG s_lastStageLog = 0;
+            const ULONGLONG stageNow = GetTickCount64();
+            if (points.empty() || stageNow - s_lastStageLog > 2000)
+            {
+                s_lastStageLog = stageNow;
+                char buffer[320];
+                snprintf(buffer, sizeof(buffer),
+                    "NavPathDebug: chosen=%s playerNode=%d targetNode=%d nodes=%d graphCost=%.1f points=%zu len=%.1fm doors=%d locked=%d tgtPos=%.0f,%.0f,%.0f",
+                    chosen->label.c_str(), playerNode ? 1 : 0, targetNode ? 1 : 0,
+                    pathNodes, pathCost, points.size(), length,
+                    doorsOnPath, lockedOnPath,
+                    chosen->position.x, chosen->position.y, chosen->position.z);
+                il2cppi_log_write(buffer);
+            }
         }
+        s_lastLabel = chosen->label;
 
         std::lock_guard<std::mutex> lock(G::navMtx);
         navPathPoints = std::move(points);
         navPathLabel = chosen->label;
         navPathLength = length;
+        navPathDoors = doorsOnPath;
+        navPathLockedDoors = lockedOnPath;
     }
 
     static void CollectDataBlock(void* block, int layer, int chain, bool chained, std::vector<ObjectiveInfo>& out)

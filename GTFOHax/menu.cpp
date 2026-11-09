@@ -1531,11 +1531,15 @@ void RenderNavPath()
     std::vector<app::Vector3> points;
     std::string label;
     float length = 0.0f;
+    int doors = 0;
+    int lockedDoors = 0;
     {
         std::lock_guard<std::mutex> lock(G::navMtx);
         points = ESP::navPathPoints;
         label = ESP::navPathLabel;
         length = ESP::navPathLength;
+        doors = ESP::navPathDoors;
+        lockedDoors = ESP::navPathLockedDoors;
     }
     if (points.size() < 2)
         return;
@@ -1560,7 +1564,9 @@ void RenderNavPath()
         {
             ImGui::PushFont(G::espFont);
             RenderESPText(ImVec2(endScreen.x, endScreen.y + 12.0f), lineColor, IM_COL32(0, 0, 0, 255),
-                label + "  " + std::to_string((int)llround(length)) + "m", true, false);
+                label + "  " + std::to_string((int)llround(length)) + "m"
+                + (doors > 0 ? "  doors " + std::to_string(doors) + (lockedDoors > 0 ? " (" + std::to_string(lockedDoors) + " locked)" : "") : ""),
+                true, false);
             ImGui::PopFont();
         }
     }
@@ -1587,6 +1593,11 @@ void RenderNavAssistant()
         return;
 
     std::sort(targets.begin(), targets.end(), [](const ESP::NavTarget& a, const ESP::NavTarget& b) {
+        // Exit is the last resort, never the first line of the objective list.
+        const bool aExit = a.label == "Exit";
+        const bool bExit = b.label == "Exit";
+        if (aExit != bExit)
+            return !aExit;
         if (a.solved != b.solved)
             return !a.solved;
         if (a.hasNode != b.hasNode)
