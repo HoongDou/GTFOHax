@@ -1557,6 +1557,67 @@ namespace ESP
     float navPrepPathLength = 0.0f;
 
     // Rebuild the weighted route at a bounded rate; rendering uses the last published polyline.
+    // Opportunistic DC tasks never preempt a prerequisite of the selected OBJ.
+    static bool ResolveNearbyBulkhead(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* from,
+        app::LG_BulkheadDoorController_Core*& active, std::vector<app::Vector3>& points, std::string& label)
+    {
+        const auto playerPos = G::localPlayer->fields._.m_position;
+        if (active && !IsUnityObjectAlive(active)) active = nullptr;
+        if (!active)
+        {
+            std::lock_guard<std::mutex> lock(G::worldBulkheadMtx);
+            float nearest = 12.0f;
+            for (auto& dc : worldBulkheadDCs)
+            {
+                if (!dc.alive() || app::LG_BulkheadDoorController_Core_get_SpawnNode(dc.bulkheadDC, NULL) != from) continue;
+                dc.update();
+                const float distance = Distance3(playerPos, dc.position);
+                if (distance < nearest) { active = dc.bulkheadDC; nearest = distance; }
+            }
+        }
+        if (!active || !active->fields.m_stateReplicator) return false;
+        const int status = static_cast<int>(active->fields.m_stateReplicator->fields.m_currentState.status);
+        if (status == 3) { active = nullptr; return false; }
+        app::Vector3 pos{};
+        if (status == 2)
+        {
+            auto interaction = active->fields.m_intUseKeyItem;
+            if (!interaction) return false;
+            const uint32_t id = static_cast<uint32_t>(FieldIntOf(interaction, "m_keyItemDatablockId"));
+            const auto key = FindWorldKeyById(id, pos, label);
+            if (key == KeyLocation::NotObserved) { label = "Optional DC: waiting for key data"; return false; }
+            if (key == KeyLocation::OnGround)
+            {
+                label = "Optional DC: " + label;
+                float length = 0;
+                return BuildPrepPath(dimension, from, pos, points, length);
+            }
+            auto terminal = reinterpret_cast<app::LG_GenericTerminalItem*>(active->fields.m_terminalItem);
+            if (!terminal || !IsUnityObjectAlive(terminal)) return false;
+            pos = app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminal, NULL);
+            label = "Optional Bulkhead DC (insert key)";
+        }
+        else
+        {
+            app::LG_SecurityDoor* door = nullptr;
+            ForEachDictEntry(active->fields.m_connectedBulkheadDoors, [&](uint8_t* entry) {
+                if (entry[8] == navSelectedLayer) door = *reinterpret_cast<app::LG_SecurityDoor**>(entry + 16);
+            });
+            if (!door || !IsUnityObjectAlive(door)) return false;
+            uint8_t doorStatus = 0;
+            if (FieldByteOf(door, "<LastStatus>k__BackingField", doorStatus)
+                && (doorStatus == 9 || doorStatus == 10 || doorStatus == 11 || doorStatus == 16))
+            { active = nullptr; return false; }
+            auto scan = navSelectedLayer == 0 ? active->fields.m_mainLayerScanHolder
+                : navSelectedLayer == 1 ? active->fields.m_secondaryLayerScanHolder : active->fields.m_thirdLayerScanHolder;
+            if (!scan || !IsUnityObjectAlive(scan)) return false;
+            pos = app::Transform_get_position(scan, NULL);
+            label = "Optional Bulkhead scan L" + std::to_string(navSelectedLayer);
+        }
+        float length = 0;
+        return BuildPrepPath(dimension, from, pos, points, length);
+    }
+
     void UpdateNavPath()
     {
         if (!G::navAssistantEnabled || !G::localPlayer)
@@ -1584,6 +1645,8 @@ namespace ESP
         static PrepRequirement requirement;
         static ULONGLONG prepPoll = 0;
         static ULONGLONG prepFingerprint = 0;
+        static app::LG_BulkheadDoorController_Core* optionalDC = nullptr;
+        static ULONGLONG optionalPoll = 0;
         const bool dimensionChanged = dimension != lastDimension || owner != G::localPlayer
             || selectedLayer != navSelectedLayer;
         selectedLayer = navSelectedLayer;
@@ -1622,7 +1685,7 @@ namespace ESP
             needed = nullptr; requirement = {};
             mainPoints.clear(); prepPoints.clear();
             doors = locked = 0;
-            if (dimensionChanged) { mainLabel.clear(); prepLabel.clear(); }
+            if (dimensionChanged) { mainLabel.clear(); prepLabel.clear(); optionalDC = nullptr; }
         }
         if (rebuild && playerNode)
         {
@@ -1758,7 +1821,14 @@ namespace ESP
                 prepPoints = std::move(next); prepLabel = label;
                 prepFingerprint = fingerprint;
             }
-            else if (!requirement.portal) { prepPoints.clear(); prepLabel.clear(); }
+            else if (!requirement.portal && !optionalDC) { prepPoints.clear(); prepLabel.clear(); }
+        }
+        if (!requirement.portal && playerNode && now - optionalPoll >= interval)
+        {
+            optionalPoll = now;
+            std::vector<app::Vector3> optionalPoints; std::string optionalLabel;
+            if (ResolveNearbyBulkhead(dimension, playerNode, optionalDC, optionalPoints, optionalLabel))
+            { prepPoints = std::move(optionalPoints); prepLabel = optionalLabel; }
         }
         if (!playerNode && now - validPathStamp > 750)
         {
