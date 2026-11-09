@@ -968,13 +968,16 @@ namespace ESP
     // that cannot be opened by walking up to them keep the heavy penalty.
     static bool DoorStatusNeedsKey(int status)
     {
-        return status == 3;
+        return status == 3 || status == 6 || status == 7;
     }
 
     // Additive instead of multiplicative: a closed door should cost a few metres of equivalent detour,
     // not scale a whole 40 m edge into 60 m, which is what made routes swing wide.
     static float PortalExtraCost(void* portal)
     {
+        // Passable as far as routing is concerned (which now includes scan-only doors): no penalty.
+        if (ClassifyPortal(portal) == DoorRouteState::Passable)
+            return 0.0f;
         bool breakable = true;
         const int status = DoorStatusOf(portal, breakable);
         if (status < 0 || DoorStatusIsPassable(status))
@@ -1033,7 +1036,12 @@ namespace ESP
         bool breakable = true;
         const int status = DoorStatusOf(portal, breakable);
         if (status == 2 || status == 7) return DoorRouteState::Blocked;
-        if (status == 3 || status == 4 || status == 5 || status == 6 || status == 8 || status == 15)
+        // A chained-puzzle door only needs a scan at the door itself: you can walk through it, so it must
+        // not be a prerequisite (nothing to fetch) nor count as a blocked door on the cyan route.
+        if (status == 4 || status == 5 || status == 8)
+            return DoorRouteState::Passable;
+        if (status == 3 || status == 6 || status == 15)
+            return DoorRouteState::Prerequisite;
             return DoorRouteState::Prerequisite;
         if (status == 12 || status == 13 || status == 14)
             return breakable ? DoorRouteState::Passable : DoorRouteState::Unknown;
@@ -1599,7 +1607,7 @@ namespace ESP
                         next.push_back(point);
                         bool breakable = true;
                         const int status = DoorStatusOf(portal, breakable);
-                        if (status >= 0) { ++doors; if (!DoorStatusIsPassable(status)) ++locked; }
+                        if (status >= 0) { ++doors; if (ClassifyPortal(portal) == DoorRouteState::Prerequisite) ++locked; }
                         if (!requirement.portal && ClassifyPortal(portal) == DoorRouteState::Prerequisite)
                         {
                             requirement = ReadPrepRequirement(portal, app::AIG_CourseNode_get_Position(chain[k-1], NULL));
