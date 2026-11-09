@@ -402,11 +402,11 @@ namespace ESP
             static ULONGLONG s_lastAutoRescan = 0;
             static int s_autoRescans = 0;
             const ULONGLONG autoNow = GetTickCount64();
-            if (items == 0 && carry == 0 && hsu == 0 && s_autoRescans < 5 && autoNow - s_lastAutoRescan > 3000)
+            if (items == 0 && carry == 0 && hsu == 0 && s_autoRescans < 1 && autoNow - s_lastAutoRescan > 3000)
             {
                 s_lastAutoRescan = autoNow;
                 s_autoRescans++;
-                il2cppi_log_write("AutoRescan: world lists empty, rebuilding (" + std::to_string(s_autoRescans) + "/5)");
+                il2cppi_log_write("AutoRescan: world lists empty, rebuilding (" + std::to_string(s_autoRescans) + "/1)");
                 Rescan();
             }
             else if (items > 0 || carry > 0 || hsu > 0)
