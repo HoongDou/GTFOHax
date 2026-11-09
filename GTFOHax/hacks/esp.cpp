@@ -1434,42 +1434,36 @@ namespace ESP
             previousCarry = teamCarry;
             lastDimension = dimension;
 
+            bool mainPower = false;
+            for (const auto& t : targets)
+                if (t.generatorTarget && t.mainObjective && t.layer == navSelectedLayer && !t.solved)
+                    mainPower = true;
             const NavTarget* chosen = nullptr;
+            int bestClass = 4;
+            float bestCost = FLT_MAX;
             for (const auto& t : targets)
             {
-                if (t.label == "Exit" || t.solved || t.held || !t.hasNode || !t.mainObjective || t.layer != navSelectedLayer)
-                    continue;
-                if (!chosen || (t.nodeDistance >= 0 && (chosen->nodeDistance < 0 || t.nodeDistance < chosen->nodeDistance)))
-                    chosen = &t;
-            }
-            bool mainPower = false, carrying = false;
-            for (const auto& t : targets)
-            {
-                if (t.generatorTarget && t.mainObjective && t.layer == navSelectedLayer && !t.solved) mainPower = true;
-                if (t.isCell && t.held && !t.solved) carrying = true;
-            }
-            if (mainPower)
-            {
-                chosen = nullptr;
-                float bestCost = FLT_MAX, previousCost = FLT_MAX;
-                const NavTarget* retained = nullptr;
-                for (const auto& t : targets)
+                if (t.solved || t.held || !t.mainObjective || t.layer != navSelectedLayer || !t.node) continue;
+                if (mainPower && (teamCarry ? !t.generatorTarget : !t.isCell)) continue;
+                std::vector<app::AIG_CourseNode*> candidateChain;
+                float cost = 0;
+                int category = 0;
+                RouteSearchResult search = RouteSearchResult::Unknown;
+                if (!FindCoursePath(playerNode, t.node, candidateChain, cost, nullptr, nullptr, true, &search))
                 {
-                    if (!t.mainObjective || t.layer != navSelectedLayer || t.solved || t.held || !t.node
-                        || (carrying ? !t.generatorTarget : !t.isCell)) continue;
-                    std::vector<app::AIG_CourseNode*> candidateChain;
-                    float candidateCost = 0;
-                    if (!FindCoursePath(playerNode, t.node, candidateChain, candidateCost, nullptr, nullptr, true)) continue;
-                    candidateCost = t.node == playerNode ? Distance3(playerPos, t.position)
-                        : candidateCost + Distance3(t.position, app::AIG_CourseNode_get_Position(t.node, NULL));
-                    if (same(t, mainIdentity, mainLabel)) { retained = &t; previousCost = candidateCost; }
-                    if (candidateCost < bestCost) { bestCost = candidateCost; chosen = &t; }
+                    category = 1;
+                    if (!FindCoursePath(playerNode, t.node, candidateChain, cost, nullptr, nullptr, false, &search))
+                    {
+                        if (search == RouteSearchResult::NoPath) continue;
+                        category = 2; cost = FLT_MAX / 4;
+                    }
                 }
-                if (retained && previousCost <= bestCost * 1.1f + 2.0f) chosen = retained;
+                cost += Distance3(t.position, app::AIG_CourseNode_get_Position(t.node, NULL));
+                const bool retain = previous == &t;
+                if (category < bestClass || (category == bestClass && (cost < bestCost
+                    || (retain && cost <= bestCost * 1.1f + 2))))
+                { chosen = &t; bestClass = category; bestCost = cost; }
             }
-            else if (previous && previous->label != "Exit" && chosen
-                && previous->nodeDistance >= 0 && previous->nodeDistance <= chosen->nodeDistance + 1)
-                chosen = previous;
             if (!chosen && !mainPower)
                 for (const auto& t : targets)
                     if (t.label == "Exit" && t.hasNode) { chosen = &t; break; }
@@ -1487,7 +1481,8 @@ namespace ESP
                 std::vector<app::AIG_CourseNode*> chain;
                 std::vector<void*> portals;
                 float cost = 0;
-                const bool haveGraphPath = targetNode && FindCoursePath(playerNode, targetNode, chain, cost, &portals);
+                RouteSearchResult searchResult = RouteSearchResult::Unknown;
+                const bool haveGraphPath = targetNode && FindCoursePath(playerNode, targetNode, chain, cost, &portals, nullptr, false, &searchResult);
                 if (haveGraphPath)
                 {
                     std::vector<app::Vector3> next{playerPos};
@@ -1522,7 +1517,7 @@ namespace ESP
                 else
                 {
                     // A sampled node with no graph route is unreachable, not a straight-line path.
-                    mainPoints.clear();
+                    if (searchResult == RouteSearchResult::NoPath || changed || now - validPathStamp > 750) mainPoints.clear();
                     doors = locked = 0;
                 }
 
