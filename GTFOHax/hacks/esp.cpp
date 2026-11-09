@@ -288,9 +288,7 @@ namespace ESP
         const int found = static_cast<int>(objects->max_length);
         log += std::string(" ") + className + "=" + std::to_string(found);
 
-        // Never wipe a list because a scan came back empty.
-        if (found == 0)
-            return;
+        // A successful empty scan is authoritative; discard objects from the previous map.
 
         std::lock_guard<std::mutex> lock(mtx);
         out.clear();
@@ -384,7 +382,7 @@ namespace ESP
         lastPlayer = G::localPlayer;
         lastDimension = G::localPlayer->fields._.m_dimensionIndex;
         const ULONGLONG pollNow = GetTickCount64();
-        const ULONGLONG pollInterval = static_cast<ULONGLONG>((std::max)(100, G::navUpdateIntervalMs));
+        const ULONGLONG pollInterval = 100; // State polling is independent of path recomputation.
         if (!contextChanged && pollNow - lastPoll < pollInterval)
             return;
         lastPoll = pollNow;
@@ -491,7 +489,7 @@ namespace ESP
 
         auto addTarget = [&](const char* kind, const std::string& key, int32_t serial,
                              const app::Vector3& position, bool solved, bool held = false, bool isCell = false,
-                             bool mainObjective = true, uintptr_t identity = 0) {
+                             bool mainObjective = true, uintptr_t identity = 0, bool generatorTarget = false) {
             NavTarget target{};
             target.label = kind;
             if (!key.empty())
@@ -504,6 +502,7 @@ namespace ESP
             target.isCell = isCell;
             target.mainObjective = mainObjective;
             target.identity = identity;
+            target.generatorTarget = generatorTarget;
             target.hasNode = false;
             target.nodeDistance = -1;
 
@@ -520,7 +519,7 @@ namespace ESP
                 {
                     target.node = node;
                     const auto it = hops.find(node);
-                    target.hasNode = it != hops.end();
+                    target.hasNode = true;
                     if (target.hasNode) target.nodeDistance = it->second;
                 }
             }
@@ -547,6 +546,7 @@ namespace ESP
                 if (!item.alive() || !item.carryItem)
                     continue;
 
+                item.update();
                 const std::string itemKey = il2cppi_to_string(item.carryItem->fields.m_itemKey);
                 const bool isCell = itemKey.find("CELL") != std::string::npos;
                 const bool registered = requiredItems.count(item.carryItem) != 0;
@@ -580,7 +580,10 @@ namespace ESP
                         continue;
                     addTarget("Generator", il2cppi_to_string(generator->fields.m_itemKey),
                         generator->fields.m_serialNumber, position,
-                        FieldBoolOf(generator, "_ObjectiveItemSolved_k__BackingField"));
+                        !GeneratorNeedsPower(generator), false, false,
+                        powerCellIsMainObjective
+                            && static_cast<int>(app::LG_PowerGenerator_Core_get_OriginLayer(generator, NULL)) == 0,
+                        reinterpret_cast<uintptr_t>(generator), true);
                 }
             }
             for (auto& coreRef : worldGenerators)
@@ -593,7 +596,10 @@ namespace ESP
                     continue;
                 addTarget("Generator", il2cppi_to_string(core->fields.m_itemKey),
                     core->fields.m_serialNumber, position,
-                    FieldBoolOf(core, "_ObjectiveItemSolved_k__BackingField"));
+                    !GeneratorNeedsPower(core), false, false,
+                    powerCellIsMainObjective
+                        && static_cast<int>(app::LG_PowerGenerator_Core_get_OriginLayer(core, NULL)) == 0,
+                    reinterpret_cast<uintptr_t>(core), true);
             }
         }
 
@@ -1233,6 +1239,9 @@ namespace ESP
         const ULONGLONG now = GetTickCount64();
         const ULONGLONG interval = static_cast<ULONGLONG>((std::max)(100, G::navUpdateIntervalMs));
         static ULONGLONG stamp = 0;
+        static ULONGLONG validPathStamp = 0;
+        static ULONGLONG retryStamp = 0;
+        static bool previousCarry = false;
         static app::eDimensionIndex__Enum lastDimension = dimension;
         static std::string mainLabel, prepLabel;
         static uintptr_t mainIdentity = 0, prepIdentity = 0;
@@ -1259,8 +1268,12 @@ namespace ESP
                 previous = &t;
         const bool invalid = !mainLabel.empty() && !previous;
         const bool powered = needed && !GeneratorNeedsPower(needed);
-        const bool rebuild = dimensionChanged || invalid || powered || now - stamp >= interval;
-        if (dimensionChanged || invalid)
+        bool teamCarry = false;
+        for (const auto& t : targets) if (t.isCell && t.held && !t.solved) teamCarry = true;
+        const bool carryChanged = teamCarry != previousCarry;
+        const bool rebuild = dimensionChanged || powered || carryChanged || now - stamp >= interval
+            || (invalid && now - retryStamp >= 100);
+        if (dimensionChanged || (invalid && playerNode))
         {
             needed = nullptr;
             mainPoints.clear(); prepPoints.clear();
@@ -1270,6 +1283,8 @@ namespace ESP
         if (rebuild && playerNode)
         {
             stamp = now;
+            retryStamp = now;
+            previousCarry = teamCarry;
             lastDimension = dimension;
 
             const NavTarget* chosen = nullptr;
@@ -1277,14 +1292,38 @@ namespace ESP
             {
                 if (t.label == "Exit" || t.solved || t.held || !t.hasNode || !t.mainObjective)
                     continue;
-                if (!chosen || t.nodeDistance < chosen->nodeDistance)
+                if (!chosen || (t.nodeDistance >= 0 && (chosen->nodeDistance < 0 || t.nodeDistance < chosen->nodeDistance)))
                     chosen = &t;
             }
-            // Keep a valid destination unless the alternative wins by more than one graph hop.
-            if (previous && previous->label != "Exit" && chosen
-                && previous->nodeDistance <= chosen->nodeDistance + 1)
+            bool mainPower = false, carrying = false;
+            for (const auto& t : targets)
+            {
+                if (t.generatorTarget && t.mainObjective && !t.solved) mainPower = true;
+                if (t.isCell && t.held && !t.solved) carrying = true;
+            }
+            if (mainPower)
+            {
+                chosen = nullptr;
+                float bestCost = FLT_MAX, previousCost = FLT_MAX;
+                const NavTarget* retained = nullptr;
+                for (const auto& t : targets)
+                {
+                    if (!t.mainObjective || t.solved || t.held || !t.node
+                        || (carrying ? !t.generatorTarget : !t.isCell)) continue;
+                    std::vector<app::AIG_CourseNode*> candidateChain;
+                    float candidateCost = 0;
+                    if (!FindCoursePath(playerNode, t.node, candidateChain, candidateCost, nullptr, nullptr, true)) continue;
+                    candidateCost = t.node == playerNode ? Distance3(playerPos, t.position)
+                        : candidateCost + Distance3(t.position, app::AIG_CourseNode_get_Position(t.node, NULL));
+                    if (same(t, mainIdentity, mainLabel)) { retained = &t; previousCost = candidateCost; }
+                    if (candidateCost < bestCost) { bestCost = candidateCost; chosen = &t; }
+                }
+                if (retained && previousCost <= bestCost * 1.1f + 2.0f) chosen = retained;
+            }
+            else if (previous && previous->label != "Exit" && chosen
+                && previous->nodeDistance >= 0 && previous->nodeDistance <= chosen->nodeDistance + 1)
                 chosen = previous;
-            if (!chosen)
+            if (!chosen && !mainPower)
                 for (const auto& t : targets)
                     if (t.label == "Exit" && t.hasNode) { chosen = &t; break; }
             if (!chosen)
@@ -1325,13 +1364,13 @@ namespace ESP
                         && Distance3(next[1], playerPos) < 2.0f)
                         next.erase(next.begin() + 1);
                     mainPoints = std::move(next);
+                    validPathStamp = now;
                 }
                 else
                 {
-                    // No graph route: the player and the target sit in the same course node (chain length
-                    // 1), or the target has no node at all. Draw a direct line so the route stays
-                    // visible instead of vanishing - GTFO nodes are large, so this is common.
-                    mainPoints.assign({ playerPos, chosen->position });
+                    // A sampled node with no graph route is unreachable, not a straight-line path.
+                    mainPoints.clear();
+                    doors = locked = 0;
                 }
 
                 if (GeneratorNeedsPower(needed))
@@ -1382,6 +1421,10 @@ namespace ESP
                 }
                 else { needed = nullptr; prepPoints.clear(); prepLabel.clear(); prepIdentity = 0; }
             }
+        }
+        if (!playerNode && now - validPathStamp > 750)
+        {
+            mainPoints.clear(); prepPoints.clear();
         }
         auto advance = [&](std::vector<app::Vector3>& points) {
             if (points.empty()) return 0.0f;
@@ -1554,6 +1597,80 @@ namespace ESP
             LogClassesMatching("Bulkhead", log, 14);
 
         il2cppi_log_write(log);
+    }
+
+    // Mid-level injection: a one-shot Rescan only sees what already existed at inject time. Cells spawn
+    // when a cell objective starts, generator clusters and terminals when their zone builds - none of
+    // those are picked up afterwards, which is why a manual Rescan was needed every time.
+    // This sweeps one dynamic type per tick so they appear on their own: full cycle is six steps.
+    void UpdateWorldScan()
+    {
+        static ULONGLONG s_lastStep = 0;
+        static int s_step = 0;
+        static bool s_probed = false;
+        static void* lastPlayer = nullptr;
+        static auto lastDimension = G::localPlayer ? G::localPlayer->fields._.m_dimensionIndex
+            : static_cast<app::eDimensionIndex__Enum>(0);
+        if (!G::localPlayer) return;
+        const bool contextChanged = lastPlayer != G::localPlayer
+            || lastDimension != G::localPlayer->fields._.m_dimensionIndex;
+        if (contextChanged)
+        {
+            lastPlayer = G::localPlayer;
+            lastDimension = G::localPlayer->fields._.m_dimensionIndex;
+            s_step = 0; s_lastStep = 0;
+        }
+
+        const ULONGLONG now = GetTickCount64();
+        if (now - s_lastStep < 150)
+            return;
+        s_lastStep = now;
+
+        std::string log;
+        if (!s_probed)
+        {
+            // FindType() needs the direct il2cpp exports resolved; Rescan() does this too, but a
+            // mid-level inject plus this path can run before anyone pressed Rescan.
+            ProbeIl2Cpp(log);
+            s_probed = true;
+        }
+
+        switch (s_step++ % 6)
+        {
+        case 0:
+            RescanList<app::CarryItemPickup_Core, WorldCarryItem>("CarryItemPickup_Core",
+                G::worldCarryMtx, worldCarryItems,
+                [](app::CarryItemPickup_Core* c) { return WorldCarryItem(c); }, log);
+            break;
+        case 1:
+            RescanList<app::LG_PowerGeneratorCluster, WorldGeneratorClusterRef>("LG_PowerGeneratorCluster",
+                G::worldGeneratorMtx, worldGeneratorClusters,
+                [](app::LG_PowerGeneratorCluster* c) { return WorldGeneratorClusterRef(c); }, log);
+            break;
+        case 2:
+            RescanList<app::LG_PowerGenerator_Core, WorldGeneratorCoreRef>("LG_PowerGenerator_Core",
+                G::worldGeneratorMtx, worldGenerators,
+                [](app::LG_PowerGenerator_Core* core) { return WorldGeneratorCoreRef(core); }, log);
+            break;
+        case 3:
+            RescanList<app::LG_HSU, WorldHSUItem>("LG_HSU",
+                G::worldHSUMtx, worldHSUItems,
+                [](app::LG_HSU* c) { return WorldHSUItem(c); }, log);
+            break;
+        case 4:
+            RescanList<app::LG_ComputerTerminal, WorldTerminalItem>("LG_ComputerTerminal",
+                G::worldTerminalsMtx, worldTerminals,
+                [](app::LG_ComputerTerminal* c) { return WorldTerminalItem(c); }, log);
+            break;
+        default:
+            RescanList<app::KeyItemPickup_Core, WorldKeyItem>("KeyItemPickup_Core",
+                G::worldKeyMtx, worldKeys,
+                [](app::KeyItemPickup_Core* c) { return WorldKeyItem(c); }, log);
+            break;
+        }
+
+        if (!log.empty())
+            il2cppi_log_write("WorldScan:" + log);
     }
 
     void Init()

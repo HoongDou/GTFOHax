@@ -471,6 +471,7 @@ namespace ESP
         bool held;          // somebody (me or a teammate) is carrying it right now
         bool isCell;        // Physical CELL identity, independent of main objective membership.
         bool mainObjective = true;
+        bool generatorTarget = false;
         uintptr_t identity = 0;
         app::AIG_CourseNode* node = nullptr;
     };
@@ -478,6 +479,9 @@ namespace ESP
 
     // Rebuilds navTargets from the tracked objective items. Must run on the game thread.
     void UpdateNavAssistant();
+
+    // Round-robin rescan of the object types that appear after injection (cells, generators, terminals).
+    void UpdateWorldScan();
 
     // Objective list read straight from WardenObjectiveManager (static Current), grouped by layer so
     // parallel and side objectives are visible instead of guessed.

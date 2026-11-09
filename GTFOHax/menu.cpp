@@ -1522,6 +1522,36 @@ void RenderAimbotESP()
 }
 
 // Route drawn as connected world-space segments from the player's node to the objective node.
+// Clip navigation segments in homogeneous space before perspective division.
+static bool ProjectNavSegment(const app::Vector3& from, const app::Vector3& to, ImVec2& a, ImVec2& b)
+{
+    struct ClipPoint { float x, y, z, w; };
+    const auto matrix = G::renderViewMatrix;
+    auto transform = [&](const app::Vector3& p) {
+        return ClipPoint{
+            matrix.m00*p.x + matrix.m01*p.y + matrix.m02*p.z + matrix.m03,
+            matrix.m10*p.x + matrix.m11*p.y + matrix.m12*p.z + matrix.m13,
+            matrix.m20*p.x + matrix.m21*p.y + matrix.m22*p.z + matrix.m23,
+            matrix.m30*p.x + matrix.m31*p.y + matrix.m32*p.z + matrix.m33};
+    };
+    auto first = transform(from), last = transform(to);
+    auto clip = [&](float fa, float fb) {
+        if (fa < 0 && fb < 0) return false;
+        if (fa >= 0 && fb >= 0) return true;
+        const float t = fa / (fa - fb);
+        const ClipPoint p{first.x+(last.x-first.x)*t, first.y+(last.y-first.y)*t,
+            first.z+(last.z-first.z)*t, first.w+(last.w-first.w)*t};
+        if (fa < 0) first = p; else last = p;
+        return true;
+    };
+    if (!clip(first.z-0.001f,last.z-0.001f) || !clip(first.w-0.001f,last.w-0.001f)
+        || !clip(first.x+first.w,last.x+last.w) || !clip(first.w-first.x,last.w-last.x)
+        || !clip(first.y+first.w,last.y+last.w) || !clip(first.w-first.y,last.w-last.y)) return false;
+    a = ImVec2((first.x/first.w+1)*0.5f*G::screenWidth, (1-first.y/first.w)*0.5f*G::screenHeight);
+    b = ImVec2((last.x/last.w+1)*0.5f*G::screenWidth, (1-last.y/last.w)*0.5f*G::screenHeight);
+    return true;
+}
+
 void RenderNavPath()
 {
     if (!G::navAssistantEnabled)
@@ -1549,7 +1579,7 @@ void RenderNavPath()
     if (points.size() < 2 && prepPoints.size() < 2)
         return;
 
-    // The route is rebuilt every 500ms, but the first point must follow the player every frame -
+    // Search follows Nav refresh; the first point follows the player every frame -
     // otherwise the line visibly lags behind and looks stuttery even at high frame rates.
     if (G::localPlayer && !points.empty())
         points.front() = G::localPlayer->fields._.m_position;
@@ -1560,7 +1590,7 @@ void RenderNavPath()
     for (size_t i = 1; i < points.size(); i++)
     {
         ImVec2 a, b;
-        if (!Math::WorldToScreen(points[i - 1], a) || !Math::WorldToScreen(points[i], b))
+        if (!ProjectNavSegment(points[i - 1], points[i], a, b))
             continue;
         draw->AddLine(a, b, lineColor, 2.0f);
         draw->AddCircleFilled(a, 2.0f, lineColor);
@@ -1576,7 +1606,7 @@ void RenderNavPath()
         for (size_t i = 1; i < prepPoints.size(); i++)
         {
             ImVec2 a, b;
-            if (!Math::WorldToScreen(prepPoints[i - 1], a) || !Math::WorldToScreen(prepPoints[i], b))
+            if (!ProjectNavSegment(prepPoints[i - 1], prepPoints[i], a, b))
                 continue;
             draw->AddLine(a, b, prepColor, 2.0f);
             draw->AddCircleFilled(a, 2.0f, prepColor);
