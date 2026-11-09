@@ -474,6 +474,36 @@ namespace ESP
     // Rebuilds navTargets from the tracked objective items. Must run on the game thread.
     void UpdateNavAssistant();
 
+    // Objective list read straight from WardenObjectiveManager (static Current), grouped by layer so
+    // parallel and side objectives are visible instead of guessed.
+    struct ObjectiveInfo
+    {
+        int layer;
+        int chain;
+        int type;
+        bool chained;
+        std::string typeName;
+        std::string text;
+    };
+    extern std::vector<ObjectiveInfo> objectiveInfos;
+    extern std::mutex objMtx;
+
+    // Reads the manager's active + chained objective dictionaries. Game thread only.
+    void UpdateObjectives();
+    const char* ObjectiveTypeName(int type);
+
+    // Shortest node route from the player to the chosen objective target, as world-space points.
+    extern std::vector<app::Vector3> navPathPoints;
+    extern std::string navPathLabel;
+    extern float navPathLength;
+
+    // Rebuilds navPathPoints. Game thread only; throttled internally.
+    void UpdateNavPath();
+
+    // One-shot self check of the course graph: node/portal counts, positions, and whether a path from
+    // the player to the exit can actually be walked. Log only - no rendering.
+    void DumpNavGraph();
+
     // Position of a standalone generator: its locator beacon when the terminal item is bound,
     // otherwise the transform of its graphics component.
     bool GetGeneratorCorePosition(app::LG_PowerGenerator_Core* core, app::Vector3& out);

@@ -1,6 +1,9 @@
 #include "esp.h"
 #include "helpers.h"
 #include <cstring>
+#include <unordered_map>
+#include <functional>
+#include <algorithm>
 
 namespace ESP
 {
@@ -492,6 +495,475 @@ namespace ESP
 
         std::lock_guard<std::mutex> lock(G::navMtx);
         navTargets = std::move(targets);
+    }
+
+    // ---- runtime field helpers: ask il2cpp for offsets instead of compiling them in ----
+    static FieldInfo* FieldOf(void* object, const char* fieldName)
+    {
+        if (!object)
+            return nullptr;
+        auto klass = il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(object));
+        if (!klass)
+            return nullptr;
+        return reinterpret_cast<FieldInfo*>(il2cpp_class_get_field_from_name(klass, fieldName));
+    }
+
+    static void* FieldPtrOf(void* object, const char* fieldName)
+    {
+        auto field = FieldOf(object, fieldName);
+        if (!field)
+            return nullptr;
+        const size_t offset = il2cpp_field_get_offset(field);
+        return *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(object) + offset);
+    }
+
+    static int32_t FieldIntOf(void* object, const char* fieldName)
+    {
+        auto field = FieldOf(object, fieldName);
+        if (!field)
+            return 0;
+        const size_t offset = il2cpp_field_get_offset(field);
+        return *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(object) + offset);
+    }
+
+    static int32_t ListSizeOf(void* list)
+    {
+        return list ? FieldIntOf(list, "_size") : 0;
+    }
+
+    static void* ListItemOf(void* list, int32_t index)
+    {
+        auto items = reinterpret_cast<uint8_t*>(FieldPtrOf(list, "_items"));
+        if (!items)
+            return nullptr;
+        return *reinterpret_cast<void**>(items + 0x20 + (size_t)index * 8);
+    }
+
+    // Dictionary entries are { int hashCode; int next; TKey key; TValue value; }. Both dictionaries we
+    // read pack to 24 bytes with the value at +16 (byte key and 8-byte LayerChainIndex key alike).
+    static void ForEachDictEntry(void* dictionary, const std::function<void(uint8_t*)>& callback)
+    {
+        if (!dictionary)
+            return;
+        auto entries = reinterpret_cast<uint8_t*>(FieldPtrOf(dictionary, "entries"));
+        const int32_t count = FieldIntOf(dictionary, "count");
+        if (!entries || count <= 0)
+            return;
+
+        const uint8_t* base = entries + 0x20;
+        for (int32_t i = 0; i < count && i < 512; i++)
+        {
+            uint8_t* entry = const_cast<uint8_t*>(base) + (size_t)i * 24;
+            if (*reinterpret_cast<void**>(entry + 16) == nullptr)
+                continue;
+            callback(entry);
+        }
+    }
+
+    const char* ObjectiveTypeName(int type)
+    {
+        switch (type)
+        {
+        case 0:  return "HSU_FindTakeSample";
+        case 1:  return "Reactor_Startup";
+        case 2:  return "Reactor_Shutdown";
+        case 3:  return "GatherSmallItems";
+        case 4:  return "ClearAPath";
+        case 5:  return "SpecialTerminalCommand";
+        case 6:  return "RetrieveBigItems";
+        case 7:  return "PowerCellDistribution";
+        case 8:  return "TerminalUplink";
+        case 9:  return "CentralGeneratorCluster";
+        case 10: return "ActivateSmallHSU";
+        case 11: return "Survival";
+        case 12: return "GatherTerminal";
+        case 13: return "CorruptedTerminalUplink";
+        case 14: return "Empty";
+        case 15: return "TimedTerminalSequence";
+        default: return "Unknown";
+        }
+    }
+
+    std::vector<ObjectiveInfo> objectiveInfos;
+    std::mutex objMtx;
+
+    static std::string BlockText(void* block)
+    {
+        // LocalizedText is { string UntranslatedText; uint Id; uint OldId; }; first pointer is the text.
+        auto header = FieldPtrOf(block, "<Header>k__BackingField");
+        if (!header)
+            return std::string();
+        return il2cppi_to_string(reinterpret_cast<Il2CppString*>(header));
+    }
+
+    // AIG_CourseNode is a plain managed object, so FindObjectsOfType never sees it. Walk from the
+    // player's own node through m_portals instead: that is also exactly what a route needs.
+    void DumpNavGraph()
+    {
+        if (!G::localPlayer)
+        {
+            il2cppi_log_write("NavGraph: no local player");
+            return;
+        }
+
+        const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
+        const app::Vector3 playerPos = G::localPlayer->fields._.m_position;
+
+        app::AIG_CourseNode* playerNode = nullptr;
+        for (float sample : { 8.0f, 20.0f, 40.0f })
+        {
+            if (app::AIG_CourseNode_TryGetCourseNode(dimension, playerPos, sample, &playerNode, NULL) && playerNode)
+                break;
+            playerNode = nullptr;
+        }
+        if (!playerNode)
+        {
+            il2cppi_log_write("NavGraph: player course node not found (8/20/40m)");
+            return;
+        }
+
+        std::unordered_map<app::AIG_CourseNode*, app::AIG_CourseNode*> parent;
+        std::vector<app::AIG_CourseNode*> frontier{ playerNode };
+        parent[playerNode] = nullptr;
+
+        int visited = 0, portalsSeen = 0, edges = 0, posOk = 0;
+
+        for (int level = 0; level < 64 && !frontier.empty(); level++)
+        {
+            std::vector<app::AIG_CourseNode*> next;
+            for (auto* node : frontier)
+            {
+                visited++;
+                const app::Vector3 position = app::AIG_CourseNode_get_Position(node, NULL);
+                if (position.x != 0.0f || position.y != 0.0f || position.z != 0.0f)
+                    posOk++;
+
+                auto portals = FieldPtrOf(node, "m_portals");
+                const int32_t portalCount = ListSizeOf(portals);
+                for (int32_t i = 0; i < portalCount && i < 64; i++)
+                {
+                    auto portal = ListItemOf(portals, i);
+                    if (!portal)
+                        continue;
+                    portalsSeen++;
+
+                    auto nodeA = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(portal, "m_nodeA"));
+                    auto nodeB = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(portal, "m_nodeB"));
+                    if (!nodeA || !nodeB)
+                        continue;
+
+                    app::AIG_CourseNode* other = (nodeA == node) ? nodeB : nodeA;
+                    if (other == node)
+                        continue;
+
+                    edges++;
+                    if (parent.find(other) != parent.end())
+                        continue;
+                    parent[other] = node;
+                    next.push_back(other);
+                }
+            }
+            frontier.swap(next);
+        }
+
+        int hops = -1;
+        float length = 0.0f;
+        std::string targetLabel = "(none)";
+        app::Vector3 targetPos{ 0.0f, 0.0f, 0.0f };
+        bool haveTarget = false;
+        {
+            std::vector<NavTarget> targets;
+            {
+                std::lock_guard<std::mutex> lock(G::navMtx);
+                targets = navTargets;
+            }
+            for (const auto& target : targets)
+            {
+                if (target.label == "Exit") { targetLabel = target.label; targetPos = target.position; haveTarget = true; break; }
+            }
+            if (!haveTarget && !targets.empty())
+            {
+                targetLabel = targets.front().label;
+                targetPos = targets.front().position;
+                haveTarget = true;
+            }
+        }
+
+        if (haveTarget)
+        {
+            app::AIG_CourseNode* targetNode = nullptr;
+            for (float sample : { 8.0f, 20.0f, 40.0f })
+            {
+                if (app::AIG_CourseNode_TryGetCourseNode(dimension, targetPos, sample, &targetNode, NULL) && targetNode)
+                    break;
+                targetNode = nullptr;
+            }
+
+            if (targetNode && parent.find(targetNode) != parent.end())
+            {
+                hops = 0;
+                app::AIG_CourseNode* walk = targetNode;
+                app::Vector3 previous = app::AIG_CourseNode_get_Position(walk, NULL);
+                while (walk && walk != playerNode && hops < 512)
+                {
+                    walk = parent[walk];
+                    if (!walk)
+                        break;
+                    const app::Vector3 current = app::AIG_CourseNode_get_Position(walk, NULL);
+                    const float dx = current.x - previous.x;
+                    const float dy = current.y - previous.y;
+                    const float dz = current.z - previous.z;
+                    length += sqrtf(dx * dx + dy * dy + dz * dz);
+                    previous = current;
+                    hops++;
+                }
+            }
+        }
+
+        char buffer[512];
+        snprintf(buffer, sizeof(buffer),
+            "NavGraph: visited=%d portals=%d edges=%d posOk=%d target=%s hops=%d len=%.1fm",
+            visited, portalsSeen, edges, posOk, targetLabel.c_str(), hops, length);
+        il2cppi_log_write(buffer);
+    }
+
+    std::vector<app::Vector3> navPathPoints;
+    std::string navPathLabel;
+    float navPathLength = 0.0f;
+
+    // Dijkstra is overkill here: the course graph is small and unweighted in hops, so a breadth first
+    // walk from the player node with the real segment lengths summed afterwards is both cheaper and
+    // simpler. Rebuilt only when the target changes or the player changes node.
+    void UpdateNavPath()
+    {
+        if (!G::navAssistantEnabled || !G::localPlayer)
+            return;
+
+        static ULONGLONG s_lastRun = 0;
+        static std::string s_lastLabel;
+        const ULONGLONG now = GetTickCount64();
+        if (now - s_lastRun < 500)
+            return;
+        s_lastRun = now;
+
+        std::vector<NavTarget> targets;
+        {
+            std::lock_guard<std::mutex> lock(G::navMtx);
+            targets = navTargets;
+        }
+
+        // Pick the closest unsolved objective that resolved to a node; fall back to the exit.
+        const NavTarget* chosen = nullptr;
+        for (const auto& target : targets)
+        {
+            if (target.solved || !target.hasNode)
+                continue;
+            if (!chosen || target.nodeDistance < chosen->nodeDistance)
+                chosen = &target;
+        }
+        if (!chosen)
+        {
+            auto it = std::find_if(targets.begin(), targets.end(),
+                [](const NavTarget& t) { return t.label == "Exit"; });
+            if (it != targets.end())
+                chosen = &*it;
+        }
+
+        if (!chosen)
+        {
+            std::lock_guard<std::mutex> lock(G::navMtx);
+            navPathPoints.clear();
+            navPathLabel.clear();
+            navPathLength = 0.0f;
+            return;
+        }
+
+        const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
+        app::AIG_CourseNode* playerNode = nullptr;
+        for (float sample : { 8.0f, 20.0f, 40.0f })
+        {
+            if (app::AIG_CourseNode_TryGetCourseNode(dimension, G::localPlayer->fields._.m_position, sample, &playerNode, NULL) && playerNode)
+                break;
+            playerNode = nullptr;
+        }
+
+        app::AIG_CourseNode* targetNode = nullptr;
+        for (float sample : { 8.0f, 20.0f, 40.0f })
+        {
+            if (app::AIG_CourseNode_TryGetCourseNode(dimension, chosen->position, sample, &targetNode, NULL) && targetNode)
+                break;
+            targetNode = nullptr;
+        }
+
+        std::vector<app::Vector3> points;
+        float length = 0.0f;
+
+        if (playerNode && targetNode)
+        {
+            std::unordered_map<app::AIG_CourseNode*, app::AIG_CourseNode*> parent;
+            std::vector<app::AIG_CourseNode*> frontier{ playerNode };
+            parent[playerNode] = nullptr;
+            bool found = (playerNode == targetNode);
+
+            for (int level = 0; level < 64 && !found && !frontier.empty(); level++)
+            {
+                std::vector<app::AIG_CourseNode*> next;
+                for (auto* node : frontier)
+                {
+                    auto portals = FieldPtrOf(node, "m_portals");
+                    const int32_t portalCount = ListSizeOf(portals);
+                    for (int32_t i = 0; i < portalCount && i < 64; i++)
+                    {
+                        auto portal = ListItemOf(portals, i);
+                        if (!portal)
+                            continue;
+                        auto nodeA = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(portal, "m_nodeA"));
+                        auto nodeB = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(portal, "m_nodeB"));
+                        if (!nodeA || !nodeB)
+                            continue;
+                        app::AIG_CourseNode* other = (nodeA == node) ? nodeB : nodeA;
+                        if (other == node || parent.find(other) != parent.end())
+                            continue;
+                        parent[other] = node;
+                        if (other == targetNode) { found = true; break; }
+                        next.push_back(other);
+                    }
+                    if (found)
+                        break;
+                }
+                frontier.swap(next);
+            }
+
+            if (found)
+            {
+                // Walk back to the player, then reverse so points run player -> target.
+                std::vector<app::AIG_CourseNode*> chain;
+                app::AIG_CourseNode* walk = targetNode;
+                while (walk && chain.size() < 256)
+                {
+                    chain.push_back(walk);
+                    if (walk == playerNode)
+                        break;
+                    walk = parent[walk];
+                }
+                std::reverse(chain.begin(), chain.end());
+
+                for (auto* node : chain)
+                    points.push_back(app::AIG_CourseNode_get_Position(node, NULL));
+                // End exactly on the objective, not on its node centre.
+                points.push_back(chosen->position);
+
+                for (size_t i = 1; i < points.size(); i++)
+                {
+                    const float dx = points[i].x - points[i - 1].x;
+                    const float dy = points[i].y - points[i - 1].y;
+                    const float dz = points[i].z - points[i - 1].z;
+                    length += sqrtf(dx * dx + dy * dy + dz * dz);
+                }
+            }
+        }
+
+        if (chosen->label != s_lastLabel || (!points.empty() && points.size() != navPathPoints.size()))
+        {
+            s_lastLabel = chosen->label;
+            char buffer[256];
+            snprintf(buffer, sizeof(buffer), "NavPath: target=%s points=%zu len=%.1fm",
+                chosen->label.c_str(), points.size(), length);
+            il2cppi_log_write(buffer);
+        }
+
+        std::lock_guard<std::mutex> lock(G::navMtx);
+        navPathPoints = std::move(points);
+        navPathLabel = chosen->label;
+        navPathLength = length;
+    }
+
+    static void CollectDataBlock(void* block, int layer, int chain, bool chained, std::vector<ObjectiveInfo>& out)
+    {
+        if (!block)
+            return;
+        ObjectiveInfo info{};
+        info.layer = layer;
+        info.chain = chain;
+        info.chained = chained;
+        info.type = FieldIntOf(block, "<Type>k__BackingField");
+        info.typeName = ObjectiveTypeName(info.type);
+        info.text = BlockText(block);
+        out.push_back(std::move(info));
+    }
+
+    void UpdateObjectives()
+    {
+        static ULONGLONG s_lastRun = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (now - s_lastRun < 1000)
+            return;
+        s_lastRun = now;
+
+        std::vector<ObjectiveInfo> result;
+        std::string classLog;
+        auto managerClass = FindGameClass("WardenObjectiveManager", classLog);
+        bool managerOk = false;
+
+        if (managerClass)
+        {
+            auto currentField = reinterpret_cast<FieldInfo*>(il2cpp_class_get_field_from_name(managerClass, "Current"));
+            if (currentField)
+            {
+                void* manager = nullptr;
+                il2cpp_field_static_get_value(currentField, &manager);
+                managerOk = manager != nullptr;
+
+                if (manager)
+                {
+                    ForEachDictEntry(FieldPtrOf(manager, "m_activeWardenObjectives"), [&](uint8_t* entry) {
+                        const int layer = *reinterpret_cast<uint8_t*>(entry + 8);
+                        CollectDataBlock(*reinterpret_cast<void**>(entry + 16), layer, -1, false, result);
+                    });
+
+                    ForEachDictEntry(FieldPtrOf(manager, "m_chainedWardenObjectives"), [&](uint8_t* entry) {
+                        const int layer = *reinterpret_cast<uint8_t*>(entry + 8);
+                        auto list = *reinterpret_cast<void**>(entry + 16);
+                        const int32_t size = ListSizeOf(list);
+                        for (int32_t i = 0; i < size && i < 32; i++)
+                            CollectDataBlock(ListItemOf(list, i), layer, i, true, result);
+                    });
+                }
+            }
+        }
+
+        std::sort(result.begin(), result.end(), [](const ObjectiveInfo& a, const ObjectiveInfo& b) {
+            if (a.layer != b.layer) return a.layer < b.layer;
+            if (a.chain != b.chain) return a.chain < b.chain;
+            return a.type < b.type;
+        });
+
+        {
+            std::lock_guard<std::mutex> lock(objMtx);
+            objectiveInfos = result;
+        }
+
+        std::string signature;
+        for (const auto& info : result)
+            signature += std::to_string(info.layer) + "/" + std::to_string(info.chain) + "/" + std::to_string(info.type) + ";";
+        static std::string s_lastSignature = "\x01";
+        if (signature != s_lastSignature)
+        {
+            s_lastSignature = signature;
+            std::string line = "ObjectivesDebug: manager=" + std::to_string(managerOk ? 1 : 0) +
+                               " count=" + std::to_string(result.size());
+            int shown = 0;
+            for (const auto& info : result)
+            {
+                if (shown++ >= 4)
+                    break;
+                line += " [L" + std::to_string(info.layer) + (info.chained ? "#" + std::to_string(info.chain) : "") +
+                        " " + info.typeName + "]";
+            }
+            if (result.empty())
+                line += " (empty)";
+            il2cppi_log_write(line);
+        }
     }
 
     void Rescan()

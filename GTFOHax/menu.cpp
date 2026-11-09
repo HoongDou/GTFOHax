@@ -806,6 +806,9 @@ void RenderTabMisc()
     ImGui::SameLine();
     ImGui::Checkbox("Objective assistant", &G::navAssistantEnabled);
     ImGui::SameLine();
+    if (ImGui::Button("Dump nav graph"))
+        G::callbacks.push([] { ESP::DumpNavGraph(); });
+    ImGui::SameLine();
     ImGui::PushItemWidth(120.0f);
     ImGui::SliderInt("Nav refresh (ms)##navinterval", &G::navUpdateIntervalMs, 0, 2000);
     ImGui::PopItemWidth();
@@ -1519,11 +1522,61 @@ void RenderAimbotESP()
     }
 }
 
+// Route drawn as connected world-space segments from the player's node to the objective node.
+void RenderNavPath()
+{
+    if (!G::navAssistantEnabled)
+        return;
+
+    std::vector<app::Vector3> points;
+    std::string label;
+    float length = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(G::navMtx);
+        points = ESP::navPathPoints;
+        label = ESP::navPathLabel;
+        length = ESP::navPathLength;
+    }
+    if (points.size() < 2)
+        return;
+
+    ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    const ImU32 lineColor = IM_COL32(80, 200, 255, 220);
+
+    for (size_t i = 1; i < points.size(); i++)
+    {
+        ImVec2 a, b;
+        if (!Math::WorldToScreen(points[i - 1], a) || !Math::WorldToScreen(points[i], b))
+            continue;
+        draw->AddLine(a, b, lineColor, 2.0f);
+        draw->AddCircleFilled(a, 2.0f, lineColor);
+    }
+
+    ImVec2 endScreen;
+    if (Math::WorldToScreen(points.back(), endScreen))
+    {
+        draw->AddCircle(endScreen, 8.0f, lineColor, 12, 2.0f);
+        if (!label.empty())
+        {
+            ImGui::PushFont(G::espFont);
+            RenderESPText(ImVec2(endScreen.x, endScreen.y + 12.0f), lineColor, IM_COL32(0, 0, 0, 255),
+                label + "  " + std::to_string((int)llround(length)) + "m", true, false);
+            ImGui::PopFont();
+        }
+    }
+}
+
 // Objective assistant HUD: objective items with graph distance from the player, unsolved first.
 void RenderNavAssistant()
 {
     if (!G::navAssistantEnabled)
         return;
+
+    std::vector<ESP::ObjectiveInfo> objectives;
+    {
+        std::lock_guard<std::mutex> lock(ESP::objMtx);
+        objectives = ESP::objectiveInfos;
+    }
 
     std::vector<ESP::NavTarget> targets;
     {
@@ -1544,6 +1597,32 @@ void RenderNavAssistant()
     ImGui::PushFont(G::espFont);
     const float lineHeight = ImGui::GetTextLineHeight() + 3.0f;
     float y = 90.0f;                                  // below the watermark
+
+    const float hx = 12.0f;
+    if (!objectives.empty())
+    {
+        ImGui::GetBackgroundDrawList()->AddRectFilled(
+            ImVec2(hx - 5.0f, y - 2.0f), ImVec2(hx + 330.0f, y + lineHeight * (float)(objectives.size() + 1)),
+            IM_COL32(0, 0, 0, 75), 3.0f);
+        RenderESPText(ImVec2(hx, y), IM_COL32(120, 200, 255, 255), IM_COL32(0, 0, 0, 255),
+            "Objectives: " + std::to_string(objectives.size()), false, false);
+        y += lineHeight;
+
+        for (const auto& objective : objectives)
+        {
+            const char* layer = objective.layer == 0 ? "Main" : (objective.layer == 1 ? "Second" : (objective.layer == 2 ? "Third" : "?"));
+            std::string line = std::string(layer) + " ";
+            if (objective.chained)
+                line += "#" + std::to_string(objective.chain) + " ";
+            line += objective.typeName;
+            if (!objective.text.empty())
+                line += "  " + objective.text;
+            RenderESPText(ImVec2(hx, y), objective.chained ? IM_COL32(180, 180, 255, 255) : IM_COL32(255, 255, 255, 255),
+                IM_COL32(0, 0, 0, 255), line, false, false);
+            y += lineHeight;
+        }
+        y += lineHeight * 0.5f;
+    }
     const float x = 12.0f;
 
     const std::string header = "Objectives: " + std::to_string(targets.size());
@@ -1603,6 +1682,7 @@ void RenderESP()
 
     }
 
+    RenderNavPath();
     RenderNavAssistant();
 
     // ESP Diagnostic: one line every 2s listing every world list size. Toggle it in Misc; it is the
