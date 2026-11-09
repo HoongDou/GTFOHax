@@ -483,8 +483,7 @@ namespace ESP
                 if (type != 7 && type != 9)
                     return;
                 powerCellObjective = true;
-                // Layer 0 is the main layer (LG_LayerType.MainLayer); only then may a cell be the
-                // cyan route's own destination.
+                // Only the selected active objective layer owns cyan CELL delivery.
                 if (*reinterpret_cast<uint8_t*>(entry + 8) == navSelectedLayer)
                     powerCellIsMainObjective = true;
             });
@@ -796,6 +795,7 @@ namespace ESP
 
         int visited = 0;
         bool found = (from == to);
+        bool unknownEdge = false;
 
         while (!queue.empty() && !found && visited < 4096)
         {
@@ -824,6 +824,7 @@ namespace ESP
                     continue;
 
                 const auto state = ClassifyPortal(portal);
+                if (state == DoorRouteState::Unknown) unknownEdge = true;
                 if (state == DoorRouteState::Blocked
                     || (reachableOnly && state != DoorRouteState::Passable))
                     continue;
@@ -848,7 +849,7 @@ namespace ESP
             *outVisited = visited;
         if (!found)
         {
-            if (result) *result = visited >= 4096 ? RouteSearchResult::Unknown : RouteSearchResult::NoPath;
+            if (result) *result = (visited >= 4096 || unknownEdge) ? RouteSearchResult::Unknown : RouteSearchResult::NoPath;
             return false;
         }
         if (result) *result = RouteSearchResult::Found;
@@ -1176,7 +1177,8 @@ namespace ESP
             auto terminal = reinterpret_cast<app::LG_GenericTerminalItem*>(r.controller->fields.m_terminalItem);
             if (!terminal || !IsUnityObjectAlive(terminal)) return false;
             const auto pos = app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminal, NULL);
-            return routeTo(pos, r.key ? "Bulkhead DC (insert key)" : "Bulkhead DC (scan)", nullptr);
+            return routeTo(pos, r.key ? "Bulkhead DC (insert key)" : "Bulkhead DC (scan)",
+                app::LG_BulkheadDoorController_Core_get_SpawnNode(r.controller, NULL));
         }
         if (r.generator && GeneratorNeedsPower(r.generator))
         {
@@ -1539,6 +1541,7 @@ namespace ESP
             float bestCost = FLT_MAX;
             for (const auto& t : targets)
             {
+                if (t.label == "Exit") continue;
                 if (t.solved || t.held || !t.mainObjective || t.layer != navSelectedLayer || !t.node) continue;
                 if (mainPower && (teamCarry ? !t.generatorTarget : !t.isCell)) continue;
                 std::vector<app::AIG_CourseNode*> candidateChain;
@@ -1560,12 +1563,15 @@ namespace ESP
                     || (retain && cost <= bestCost * 1.1f + 2))))
                 { chosen = &t; bestClass = category; bestCost = cost; }
             }
-            if (!chosen && !mainPower)
+            bool pendingObjective = false;
+            for (const auto& t : targets)
+                if (t.label != "Exit" && t.mainObjective && t.layer == navSelectedLayer && !t.solved) pendingObjective = true;
+            if (!chosen && !mainPower && !pendingObjective)
                 for (const auto& t : targets)
                     if (t.label == "Exit" && t.hasNode) { chosen = &t; break; }
             if (!chosen)
             {
-                mainPoints.clear(); prepPoints.clear(); mainLabel.clear(); prepLabel.clear(); needed = nullptr;
+                mainPoints.clear(); prepPoints.clear(); mainLabel.clear(); prepLabel.clear(); needed = nullptr; requirement = {};
                 doors = locked = 0;
             }
             else
@@ -1632,7 +1638,7 @@ namespace ESP
                 app::Vector3 pos{}; std::string name;
                 fingerprint ^= static_cast<ULONGLONG>(FindWorldKeyById(requirement.key, pos, name)) << 4;
             }
-            if (requirement.portal && (rebuild || fingerprint != prepFingerprint))
+            if (requirement.portal && (rebuild || prepPoints.empty() || fingerprint != prepFingerprint))
             {
                 std::unordered_set<void*> visiting;
                 std::vector<app::Vector3> next; std::string label;
