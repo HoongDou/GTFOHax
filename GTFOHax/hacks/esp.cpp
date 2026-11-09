@@ -68,6 +68,7 @@ namespace ESP
     std::vector<WorldStackItem> worldStackItems;
     std::vector<WorldPlacedRect> worldPlacedRects;
     std::vector<NavTarget> navTargets;
+    int navSelectedLayer = 0;
     static app::eDimensionIndex__Enum navTargetDimension = static_cast<app::eDimensionIndex__Enum>(0);
 
     bool GetGeneratorPosition(app::LG_PowerGeneratorCluster* cluster, app::LG_PowerGenerator_Core* generator, int index, app::Vector3& out)
@@ -443,6 +444,7 @@ namespace ESP
             ? reinterpret_cast<app::WardenObjectiveManager__StaticFields*>(managerClass->static_fields) : nullptr;
         auto manager = managerStatics ? managerStatics->Current : nullptr;
         std::unordered_set<void*> requiredItems;
+        std::unordered_map<void*, std::pair<int, int>> objectiveOwners;
         auto collect = [&](void* dictionary, bool collection) {
             ForEachDictEntry(dictionary, [&](uint8_t* entry) {
                 const auto layer = static_cast<app::LG_LayerType__Enum>(entry[8]);
@@ -451,10 +453,13 @@ namespace ESP
                     return;
                 void* value = *reinterpret_cast<void**>(entry + 16);
                 if (!collection)
-                    requiredItems.insert(value);
+                { requiredItems.insert(value); objectiveOwners[value] = { static_cast<int>(layer), chain }; }
                 else
                     for (int i = 0; i < ListSizeOf(value); ++i)
-                        requiredItems.insert(ListItemOf(value, i));
+                    {
+                        auto item = ListItemOf(value, i);
+                        requiredItems.insert(item); objectiveOwners[item] = { static_cast<int>(layer), chain };
+                    }
             });
         };
         if (manager)
@@ -480,7 +485,7 @@ namespace ESP
                 powerCellObjective = true;
                 // Layer 0 is the main layer (LG_LayerType.MainLayer); only then may a cell be the
                 // cyan route's own destination.
-                if (*reinterpret_cast<uint8_t*>(entry + 8) == 0)
+                if (*reinterpret_cast<uint8_t*>(entry + 8) == navSelectedLayer)
                     powerCellIsMainObjective = true;
             });
         }
@@ -520,7 +525,11 @@ namespace ESP
             target.isCell = isCell;
             target.mainObjective = mainObjective;
             target.identity = identity;
+            const auto owner = objectiveOwners.find(reinterpret_cast<void*>(identity));
+            if (owner != objectiveOwners.end())
+            { target.layer = owner->second.first; target.chain = owner->second.second; }
             target.generatorTarget = generatorTarget;
+            if (isCell && mainObjective && owner == objectiveOwners.end()) target.layer = navSelectedLayer;
             target.hasNode = false;
             target.nodeDistance = -1;
 
@@ -541,6 +550,12 @@ namespace ESP
                     if (it != hops.end()) target.nodeDistance = it->second;
                 }
             }
+            if (generatorTarget && owner == objectiveOwners.end())
+            {
+                auto core = reinterpret_cast<app::LG_PowerGenerator_Core*>(identity);
+                target.layer = static_cast<int>(app::LG_PowerGenerator_Core_get_OriginLayer(core, NULL));
+                target.chain = app::LG_PowerGenerator_Core_get_WardenObjectiveChainIndex(core, NULL);
+            }
             targets.push_back(std::move(target));
         };
 
@@ -553,7 +568,8 @@ namespace ESP
                 addTarget("HSU",
                     il2cppi_to_string(item.hsuItem->fields.m_itemKey) + HolderOf(item.hsuItem),
                     item.hsuItem->fields.m_serialNumber, item.position,
-                    FieldBoolOf(item.hsuItem, "_ObjectiveItemSolved_k__BackingField"));
+                    FieldBoolOf(item.hsuItem, "_ObjectiveItemSolved_k__BackingField"), false, false, true,
+                    reinterpret_cast<uintptr_t>(item.hsuItem));
             }
         }
 
@@ -1365,6 +1381,7 @@ namespace ESP
         static ULONGLONG validPathStamp = 0;
         static ULONGLONG retryStamp = 0;
         static bool previousCarry = false;
+        static int selectedLayer = -1;
         static app::eDimensionIndex__Enum lastDimension = dimension;
         static std::string mainLabel, prepLabel;
         static uintptr_t mainIdentity = 0, prepIdentity = 0;
@@ -1377,7 +1394,9 @@ namespace ESP
         app::LG_BulkheadDoorController_Core* routeBulkheadDC = nullptr;
         bool routePuzzle = false;
         app::Vector3 routeDoorPos{ 0.0f, 0.0f, 0.0f };
-        const bool dimensionChanged = dimension != lastDimension || owner != G::localPlayer;
+        const bool dimensionChanged = dimension != lastDimension || owner != G::localPlayer
+            || selectedLayer != navSelectedLayer;
+        selectedLayer = navSelectedLayer;
         owner = G::localPlayer;
         std::vector<NavTarget> targets;
         app::eDimensionIndex__Enum targetDimension;
@@ -1392,7 +1411,7 @@ namespace ESP
         };
         const NavTarget* previous = nullptr;
         for (const auto& t : targets)
-            if (same(t, mainIdentity, mainLabel) && !t.solved && !t.held && t.hasNode && t.mainObjective)
+            if (same(t, mainIdentity, mainLabel) && !t.solved && !t.held && t.hasNode && t.mainObjective && t.layer == navSelectedLayer)
                 previous = &t;
         const bool invalid = !mainLabel.empty() && !previous;
         const bool powered = needed && !GeneratorNeedsPower(needed);
@@ -1418,7 +1437,7 @@ namespace ESP
             const NavTarget* chosen = nullptr;
             for (const auto& t : targets)
             {
-                if (t.label == "Exit" || t.solved || t.held || !t.hasNode || !t.mainObjective)
+                if (t.label == "Exit" || t.solved || t.held || !t.hasNode || !t.mainObjective || t.layer != navSelectedLayer)
                     continue;
                 if (!chosen || (t.nodeDistance >= 0 && (chosen->nodeDistance < 0 || t.nodeDistance < chosen->nodeDistance)))
                     chosen = &t;
@@ -1426,7 +1445,7 @@ namespace ESP
             bool mainPower = false, carrying = false;
             for (const auto& t : targets)
             {
-                if (t.generatorTarget && t.mainObjective && !t.solved) mainPower = true;
+                if (t.generatorTarget && t.mainObjective && t.layer == navSelectedLayer && !t.solved) mainPower = true;
                 if (t.isCell && t.held && !t.solved) carrying = true;
             }
             if (mainPower)
@@ -1436,7 +1455,7 @@ namespace ESP
                 const NavTarget* retained = nullptr;
                 for (const auto& t : targets)
                 {
-                    if (!t.mainObjective || t.solved || t.held || !t.node
+                    if (!t.mainObjective || t.layer != navSelectedLayer || t.solved || t.held || !t.node
                         || (carrying ? !t.generatorTarget : !t.isCell)) continue;
                     std::vector<app::AIG_CourseNode*> candidateChain;
                     float candidateCost = 0;

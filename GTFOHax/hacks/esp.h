@@ -472,10 +472,13 @@ namespace ESP
         bool isCell;        // Physical CELL identity, independent of main objective membership.
         bool mainObjective = true;
         bool generatorTarget = false;
+        int layer = 0;
+        int chain = 0;
         uintptr_t identity = 0;
         app::AIG_CourseNode* node = nullptr;
     };
     extern std::vector<NavTarget> navTargets;
+    extern int navSelectedLayer;
 
     // Rebuilds navTargets from the tracked objective items. Must run on the game thread.
     void UpdateNavAssistant();

@@ -806,6 +806,7 @@ void RenderTabMisc()
 
     // Navigation controls get their own block instead of being squeezed onto one line.
     ImGui::Checkbox("Objective assistant", &G::navAssistantEnabled);
+    ImGui::Combo("Navigation objective layer", &ESP::navSelectedLayer, "Main\0Secondary\0Overload\0");
     ImGui::PushItemWidth(180.0f);
     ImGui::SliderInt("Nav refresh (ms, 0 = 100ms)##navinterval", &G::navUpdateIntervalMs, 0, 2000);
     ImGui::PopItemWidth();
