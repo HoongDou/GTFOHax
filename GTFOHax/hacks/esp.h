@@ -479,6 +479,8 @@ namespace ESP
     };
     extern std::vector<NavTarget> navTargets;
     extern int navSelectedLayer;
+    extern uintptr_t navManualTarget;
+    extern std::vector<NavTarget> navTargetHistory;
 
     // Rebuilds navTargets from the tracked objective items. Must run on the game thread.
     void UpdateNavAssistant();

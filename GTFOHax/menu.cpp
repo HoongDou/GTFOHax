@@ -807,6 +807,32 @@ void RenderTabMisc()
     // Navigation controls get their own block instead of being squeezed onto one line.
     ImGui::Checkbox("Objective assistant", &G::navAssistantEnabled);
     ImGui::Combo("Navigation objective layer", &ESP::navSelectedLayer, "Main\0Secondary\0Overload\0");
+    std::vector<ESP::NavTarget> objectiveChoices;
+    uintptr_t selectedTarget = 0;
+    {
+        std::lock_guard<std::mutex> lock(G::navMtx);
+        objectiveChoices = ESP::navTargetHistory;
+        selectedTarget = ESP::navManualTarget;
+    }
+    std::string selectedName = selectedTarget ? "Selected objective" : "Automatic";
+    for (const auto& target : objectiveChoices)
+        if (target.identity == selectedTarget) selectedName = target.label;
+    if (ImGui::BeginCombo("Objective target", selectedName.c_str()))
+    {
+        if (ImGui::Selectable("Automatic", selectedTarget == 0))
+            G::callbacks.push([] { ESP::navManualTarget = 0; });
+        for (const auto& target : objectiveChoices)
+        {
+            const auto label = "L" + std::to_string(target.layer) + " " + target.label
+                + (target.solved ? " [done / last known]" : " [pending]") + "##" + std::to_string(target.identity);
+            if (ImGui::Selectable(label.c_str(), selectedTarget == target.identity))
+            {
+                const auto id = target.identity;
+                G::callbacks.push([id] { ESP::navManualTarget = id; });
+            }
+        }
+        ImGui::EndCombo();
+    }
     ImGui::PushItemWidth(180.0f);
     ImGui::SliderInt("Nav refresh (ms, 0 = 100ms)##navinterval", &G::navUpdateIntervalMs, 0, 2000);
     ImGui::PopItemWidth();

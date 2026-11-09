@@ -69,6 +69,8 @@ namespace ESP
     std::vector<WorldPlacedRect> worldPlacedRects;
     std::vector<NavTarget> navTargets;
     int navSelectedLayer = 0;
+    uintptr_t navManualTarget = 0;
+    std::vector<NavTarget> navTargetHistory;
     static app::eDimensionIndex__Enum navTargetDimension = static_cast<app::eDimensionIndex__Enum>(0);
 
     bool GetGeneratorPosition(app::LG_PowerGeneratorCluster* cluster, app::LG_PowerGenerator_Core* generator, int index, app::Vector3& out)
@@ -655,6 +657,17 @@ namespace ESP
         }
 
         std::lock_guard<std::mutex> lock(G::navMtx);
+        static void* historyPlayer = nullptr;
+        static auto historyDimension = dimension;
+        if (historyPlayer != G::localPlayer || historyDimension != dimension)
+        { navTargetHistory.clear(); navManualTarget = 0; historyPlayer = G::localPlayer; historyDimension = dimension; }
+        for (const auto& t : targets)
+        {
+            if (!t.identity || (!t.mainObjective && !t.generatorTarget)) continue;
+            auto found = std::find_if(navTargetHistory.begin(), navTargetHistory.end(),
+                [&](const NavTarget& old) { return old.identity == t.identity; });
+            if (found == navTargetHistory.end()) navTargetHistory.push_back(t); else *found = t;
+        }
         navTargets = std::move(targets);
         navTargetDimension = dimension;
     }
@@ -1557,6 +1570,7 @@ namespace ESP
         static ULONGLONG validPathStamp = 0;
         static ULONGLONG retryStamp = 0;
         static bool previousCarry = false;
+        static uintptr_t previousManualTarget = 0;
         static int selectedLayer = -1;
         static app::eDimensionIndex__Enum lastDimension = dimension;
         static std::string mainLabel, prepLabel;
@@ -1579,6 +1593,11 @@ namespace ESP
         {
             std::lock_guard<std::mutex> lock(G::navMtx);
             targets = navTargets;
+            if (navManualTarget)
+                for (const auto& t : navTargetHistory)
+                    if (t.identity == navManualTarget
+                        && std::none_of(targets.begin(), targets.end(), [&](const NavTarget& live) { return live.identity == t.identity; }))
+                        targets.push_back(t);
             targetDimension = navTargetDimension;
         }
         if (targetDimension != dimension) targets.clear();
@@ -1587,14 +1606,16 @@ namespace ESP
         };
         const NavTarget* previous = nullptr;
         for (const auto& t : targets)
-            if (same(t, mainIdentity, mainLabel) && !t.solved && !t.held && t.hasNode && t.mainObjective && t.layer == navSelectedLayer)
+            if (same(t, mainIdentity, mainLabel) && (!t.solved || t.identity == navManualTarget) && !t.held && t.hasNode
+                && ((navManualTarget && t.identity == navManualTarget) || (!navManualTarget && t.mainObjective && t.layer == navSelectedLayer)))
                 previous = &t;
         const bool invalid = !mainLabel.empty() && !previous;
         const bool powered = needed && !GeneratorNeedsPower(needed);
         bool teamCarry = false;
         for (const auto& t : targets) if (t.isCell && t.held && !t.solved) teamCarry = true;
         const bool carryChanged = teamCarry != previousCarry;
-        const bool rebuild = dimensionChanged || powered || carryChanged || now - stamp >= interval
+        const bool manualChanged = previousManualTarget != navManualTarget;
+        const bool rebuild = dimensionChanged || manualChanged || powered || carryChanged || now - stamp >= interval
             || (invalid && now - retryStamp >= 100);
         if (dimensionChanged || (invalid && playerNode))
         {
@@ -1608,6 +1629,7 @@ namespace ESP
             stamp = now;
             retryStamp = now;
             previousCarry = teamCarry;
+            previousManualTarget = navManualTarget;
             lastDimension = dimension;
 
             bool mainPower = false;
@@ -1620,8 +1642,14 @@ namespace ESP
             for (const auto& t : targets)
             {
                 if (t.label == "Exit") continue;
-                if (t.solved || t.held || !t.mainObjective || t.layer != navSelectedLayer || !t.node) continue;
-                if (mainPower && (teamCarry ? !t.generatorTarget : !t.isCell)) continue;
+                if (!t.node || t.held) continue;
+                if (navManualTarget)
+                { if (t.identity != navManualTarget) continue; }
+                else
+                {
+                    if (t.solved || !t.mainObjective || t.layer != navSelectedLayer) continue;
+                    if (mainPower && (teamCarry ? !t.generatorTarget : !t.isCell)) continue;
+                }
                 std::vector<app::AIG_CourseNode*> candidateChain;
                 float cost = 0;
                 int category = 0;
@@ -1644,7 +1672,7 @@ namespace ESP
             bool pendingObjective = false;
             for (const auto& t : targets)
                 if (t.label != "Exit" && t.mainObjective && t.layer == navSelectedLayer && !t.solved) pendingObjective = true;
-            if (!chosen && !mainPower && !pendingObjective)
+            if (!chosen && !navManualTarget && !mainPower && !pendingObjective)
                 for (const auto& t : targets)
                     if (t.label == "Exit" && t.hasNode) { chosen = &t; break; }
             if (!chosen)
