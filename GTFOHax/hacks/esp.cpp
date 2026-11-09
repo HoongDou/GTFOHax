@@ -1577,7 +1577,8 @@ namespace ESP
             else
             {
                 const bool changed = !same(*chosen, mainIdentity, mainLabel);
-                if (changed || powered) { needed = nullptr; requirement = {}; prepIdentity = 0; }
+                if (changed || powered)
+                { needed = nullptr; requirement = {}; prepIdentity = 0; prepPoints.clear(); prepLabel.clear(); }
                 mainLabel = chosen->label; mainIdentity = chosen->identity;
                 auto targetNode = chosen->node;
                 std::vector<app::AIG_CourseNode*> chain;
