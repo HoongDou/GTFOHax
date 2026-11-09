@@ -534,7 +534,7 @@ namespace ESP
                     target.node = node;
                     const auto it = hops.find(node);
                     target.hasNode = true;
-                    if (target.hasNode) target.nodeDistance = it->second;
+                    if (it != hops.end()) target.nodeDistance = it->second;
                 }
             }
             targets.push_back(std::move(target));
