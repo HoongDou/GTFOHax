@@ -258,6 +258,14 @@ namespace ESP
 
     static app::Type* FindType(const char* className, std::string& log)
     {
+        // FindGameClass falls back to a full image scan whenever the namespace guess misses, and the log
+        // showed that "[asm=103] ..." enumeration on every single scan. A class identity never changes
+        // for the lifetime of the process, so cache the resolved Type and pay that cost once.
+        static std::unordered_map<std::string, app::Type*> s_cache;
+        const auto cached = s_cache.find(className);
+        if (cached != s_cache.end())
+            return cached->second;
+
         auto& api = GetDirectIl2Cpp(log);
         auto klass = FindGameClass(className, log);
         if (!klass || !api.ok)
@@ -265,7 +273,10 @@ namespace ESP
         auto type = api.class_get_type(klass);
         if (!type)
             return nullptr;
-        return reinterpret_cast<app::Type*>(api.type_get_object(type));
+
+        auto object = reinterpret_cast<app::Type*>(api.type_get_object(type));
+        s_cache.emplace(className, object);
+        return object;
     }
 
     template <typename TCore, typename TItem, typename TMake>
@@ -1605,32 +1616,46 @@ namespace ESP
     // This sweeps one dynamic type per tick so they appear on their own: full cycle is six steps.
     void UpdateWorldScan()
     {
-        static ULONGLONG s_lastStep = 0;
+        // Every world object is spawned during the level load, so continuous polling only bought frame
+        // time: the log showed a full type lookup every 150 ms. Instead run one bounded sweep per level -
+        // two passes over the six dynamic types, spaced out to let late spawners appear - and then do
+        // nothing at all until the level changes.
+        static void* s_lastPlayer = nullptr;
+        static app::eDimensionIndex__Enum s_lastDimension = static_cast<app::eDimensionIndex__Enum>(-1);
+        static int s_stepsLeft = 0;
         static int s_step = 0;
+        static int s_epoch = 0;
+        static ULONGLONG s_nextStep = 0;
         static bool s_probed = false;
-        static void* lastPlayer = nullptr;
-        static auto lastDimension = G::localPlayer ? G::localPlayer->fields._.m_dimensionIndex
-            : static_cast<app::eDimensionIndex__Enum>(0);
-        if (!G::localPlayer) return;
-        const bool contextChanged = lastPlayer != G::localPlayer
-            || lastDimension != G::localPlayer->fields._.m_dimensionIndex;
-        if (contextChanged)
+
+        if (!G::localPlayer)
+            return;
+
+        const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
+        if (s_lastPlayer != G::localPlayer || s_lastDimension != dimension)
         {
-            lastPlayer = G::localPlayer;
-            lastDimension = G::localPlayer->fields._.m_dimensionIndex;
-            s_step = 0; s_lastStep = 0;
+            s_lastPlayer = G::localPlayer;
+            s_lastDimension = dimension;
+            ++s_epoch;
+            s_stepsLeft = 12;                       // two passes over six types
+            s_step = 0;
+            s_nextStep = GetTickCount64() + 1500;   // let the level finish spawning first
         }
 
+        if (s_stepsLeft <= 0)
+            return;                                 // steady state: no work, no cost
+
         const ULONGLONG now = GetTickCount64();
-        if (now - s_lastStep < 150)
+        if (now < s_nextStep)
             return;
-        s_lastStep = now;
+        s_nextStep = now + 600;                     // one type per 600 ms -> a pass takes ~3.6 s
+        --s_stepsLeft;
 
         std::string log;
         if (!s_probed)
         {
-            // FindType() needs the direct il2cpp exports resolved; Rescan() does this too, but a
-            // mid-level inject plus this path can run before anyone pressed Rescan.
+            // FindType() needs the direct il2cpp exports resolved; a mid-level injection can reach this
+            // path before anybody pressed Rescan.
             ProbeIl2Cpp(log);
             s_probed = true;
         }
@@ -1669,8 +1694,9 @@ namespace ESP
             break;
         }
 
-        if (!log.empty())
-            il2cppi_log_write("WorldScan:" + log);
+        // One line per sweep instead of one per type.
+        if (s_stepsLeft == 0)
+            il2cppi_log_write("WorldScan: sweep done (epoch " + std::to_string(s_epoch) + ")" + log);
     }
 
     void Init()
