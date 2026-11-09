@@ -1054,6 +1054,18 @@ namespace ESP
         return DoorRouteState::Unknown;
     }
 
+    static std::string PortalAlarmInfo(void* portal)
+    {
+        auto door = FieldPtrOf(portal, "m_door");
+        auto locks = FieldPtrOf(door, "m_locksComp");
+        if (!locks) locks = FieldPtrOf(door, "m_locks");
+        auto puzzle = FieldPtrOf(locks, "<ChainedPuzzleToSolve>k__BackingField");
+        auto data = FieldPtrOf(puzzle, "<Data>k__BackingField");
+        if (!data || !FieldBoolOf(data, "<TriggerAlarmOnActivate>k__BackingField")) return {};
+        return FieldBoolOf(data, "<DisableSurvivalWaveOnComplete>k__BackingField")
+            ? "Alarm scan" : "Persistent alarm: wave continues after scan";
+    }
+
     // What a blocking door still needs, read from LG_SecurityDoor_Locks:
     //   m_gateKeyItemNeeded      -> key card, DataBlockID identifies which one
     //   m_powerGeneratorNeeded   -> a cell has to go into that generator (handled by the caller)
@@ -1498,6 +1510,7 @@ namespace ESP
         static app::LG_PowerGenerator_Core* needed = nullptr;
         static void* owner = nullptr;
         static int doors = 0, locked = 0;
+        static std::string alarmInfo;
         // Door on the current route that still needs something before it opens.
         static PrepRequirement requirement;
         static ULONGLONG prepPoll = 0;
@@ -1600,9 +1613,13 @@ namespace ESP
                 {
                     std::vector<app::Vector3> next{playerPos};
                     doors = locked = 0;
+                    alarmInfo.clear();
                     for (size_t k = 1; k < chain.size(); ++k)
                     {
                         auto portal = portals[k];
+                        const auto alarm = PortalAlarmInfo(portal);
+                        if (alarmInfo.empty() || alarm.find("Persistent") == 0)
+                            if (!alarm.empty()) alarmInfo = alarm;
                         app::Vector3 point;
                         if (!FieldBoolOf(portal, "m_hasPosition") || !FieldVector3Of(portal, "m_position", point))
                             point = app::AIG_CourseNode_get_Position(chain[k], NULL);
@@ -1683,7 +1700,7 @@ namespace ESP
 
         const float length = advance(mainPoints), prepLength = advance(prepPoints);
         std::lock_guard<std::mutex> lock(G::navMtx);
-        navPathPoints = mainPoints; navPathLabel = mainLabel; navPathLength = length;
+        navPathPoints = mainPoints; navPathLabel = mainLabel + (alarmInfo.empty() ? "" : " [" + alarmInfo + "]"); navPathLength = length;
         navPathDoors = doors; navPathLockedDoors = locked;
         navPrepPathPoints = prepPoints; navPrepPathLabel = prepLabel; navPrepPathLength = prepLength;
     }
