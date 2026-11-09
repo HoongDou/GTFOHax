@@ -18,6 +18,9 @@ namespace ESP
     static bool  FieldBoolOf(void* object, const char* fieldName);
     static int32_t FieldIntOf(void* object, const char* fieldName);
     static app::LG_PowerGenerator_Core* NeededGeneratorForPortal(void* portal);
+    static void ReadDoorLockRequirement(void* portal, uint32_t& keyId, uint32_t& bulkheadKeyId, bool& puzzle,
+                                      app::LG_BulkheadDoorController_Core** bulkheadOut);
+    static bool FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel);
     static int DoorStatusOf(void* portal, bool& breakable);
     static bool GeneratorNeedsPower(app::LG_PowerGenerator_Core* generator);
     static bool BuildPrepPath(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* fromNode,
@@ -1000,6 +1003,74 @@ namespace ESP
         return generator;
     }
 
+    // What a blocking door still needs, read from LG_SecurityDoor_Locks:
+    //   m_gateKeyItemNeeded      -> key card, DataBlockID identifies which one
+    //   m_powerGeneratorNeeded   -> a cell has to go into that generator (handled by the caller)
+    //   m_bulkheadDCNeeded       -> bulkhead door, the controller's Interact_RequireKeyItem names the key
+    //   <ChainedPuzzleToSolve>   -> alarm scan, nothing to fetch, you do it at the door
+    static void ReadDoorLockRequirement(void* portal, uint32_t& keyId, uint32_t& bulkheadKeyId, bool& puzzle,
+                                      app::LG_BulkheadDoorController_Core** bulkheadOut = nullptr)
+    {
+        keyId = bulkheadKeyId = 0;
+        puzzle = false;
+
+        auto door = FieldPtrOf(portal, "m_door");
+        if (!door)
+            return;
+
+        auto locks = FieldPtrOf(door, "m_locksComp");
+        if (!locks)
+            locks = FieldPtrOf(door, "m_locks");
+        if (!locks)
+            return;
+
+        if (auto key = FieldPtrOf(locks, "m_gateKeyItemNeeded"))
+            keyId = static_cast<uint32_t>(FieldIntOf(key, "<DataBlockID>k__BackingField"));
+
+        if (auto bulkhead = FieldPtrOf(locks, "m_bulkheadDCNeeded"))
+        {
+            if (bulkheadOut)
+                *bulkheadOut = reinterpret_cast<app::LG_BulkheadDoorController_Core*>(bulkhead);
+            if (auto requireKey = FieldPtrOf(bulkhead, "m_intUseKeyItem"))
+                bulkheadKeyId = static_cast<uint32_t>(FieldIntOf(requireKey, "m_keyItemDatablockId"));
+        }
+
+        puzzle = FieldPtrOf(locks, "<ChainedPuzzleToSolve>k__BackingField") != nullptr;
+    }
+
+    // Finds the world key item that opens this door. Returns false when no such key is lying around
+    // (already taken, or not spawned yet) - the caller then points at the door itself instead.
+    static bool FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel)
+    {
+        if (dataBlockId == 0)
+            return false;
+
+        std::lock_guard<std::mutex> lock(G::worldKeyMtx);
+        for (auto& key : worldKeys)
+        {
+            if (!key.alive() || !key.keyItem || !key.pickupItem)
+                continue;
+
+            auto keyItem = reinterpret_cast<app::GateKeyItem*>(FieldPtrOf(key.keyItem, "m_keyItem"));
+            if (!keyItem)
+                continue;
+            if (static_cast<uint32_t>(FieldIntOf(keyItem, "<DataBlockID>k__BackingField")) != dataBlockId)
+                continue;
+
+            // Somebody already carries it: the door is the destination, not the key.
+            if (FieldPtrOf(key.keyItem, "<PickedUpByPlayer>k__BackingField"))
+                return false;
+
+            outPos = key.state.placement.position;
+            std::string name = il2cppi_to_string(keyItem->fields.m_keyName);
+            if (name.find("KEY_") != std::string::npos)
+                name = "KEYCARD";
+            outLabel = "Key " + name + "_" + std::to_string(keyItem->fields.m_keyNum);
+            return true;
+        }
+        return false;
+    }
+
     // Same shape as the main route: player -> portal doorways -> node centres -> the object itself.
     static bool BuildPrepPath(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* fromNode,
                               const app::Vector3& targetPos, std::vector<app::Vector3>& outPoints, float& outLength,
@@ -1280,6 +1351,11 @@ namespace ESP
         static app::LG_PowerGenerator_Core* needed = nullptr;
         static void* owner = nullptr;
         static int doors = 0, locked = 0;
+        // Door on the current route that still needs something before it opens.
+        uint32_t routeKeyId = 0, routeBulkheadKeyId = 0;
+        app::LG_BulkheadDoorController_Core* routeBulkheadDC = nullptr;
+        bool routePuzzle = false;
+        app::Vector3 routeDoorPos{ 0.0f, 0.0f, 0.0f };
         const bool dimensionChanged = dimension != lastDimension || owner != G::localPlayer;
         owner = G::localPlayer;
         std::vector<NavTarget> targets;
@@ -1387,6 +1463,12 @@ namespace ESP
                         const int status = DoorStatusOf(portal, breakable);
                         if (status >= 0) { ++doors; if (!DoorStatusIsPassable(status)) ++locked; }
                         if (!needed) needed = NeededGeneratorForPortal(portal);
+                        if (!routeKeyId && !routeBulkheadKeyId && !routePuzzle)
+                        {
+                            ReadDoorLockRequirement(portal, routeKeyId, routeBulkheadKeyId, routePuzzle, &routeBulkheadDC);
+                            if (routeKeyId || routeBulkheadKeyId || routePuzzle)
+                                routeDoorPos = point;
+                        }
                     }
                     next.push_back(chosen->position);
                     // Preserve a consumed leading doorway when an otherwise identical route is rebuilt.
@@ -1404,7 +1486,55 @@ namespace ESP
                     doors = locked = 0;
                 }
 
-                if (GeneratorNeedsPower(needed))
+                if (routeKeyId || routeBulkheadKeyId)
+                {
+                    // Key card / bulkhead key: the prep route goes straight to the key. The cyan route is
+                    // untouched - it still points at the objective.
+                    const uint32_t neededId = routeKeyId ? routeKeyId : routeBulkheadKeyId;
+                    app::Vector3 keyPos{ 0.0f, 0.0f, 0.0f };
+                    std::string keyLabel;
+                    if (!FindWorldKeyById(neededId, keyPos, keyLabel))
+                    {
+                        // Nobody can fetch it any more (already carried, or it never spawned): walk to the
+                        // door itself, which is the only remaining step.
+                        keyPos = routeDoorPos;
+                        if (routeBulkheadDC)
+                        {
+                            // The bulkhead controller is where the key actually goes, so aim there.
+                            app::Vector3 dcPos{ 0.0f, 0.0f, 0.0f };
+                            bool haveDc = false;
+                            {
+                                std::lock_guard<std::mutex> lk(G::worldBulkheadMtx);
+                                for (auto& dc : worldBulkheadDCs)
+                                {
+                                    if (dc.bulkheadDC != routeBulkheadDC)
+                                        continue;
+                                    dcPos = dc.position;
+                                    haveDc = true;
+                                    break;
+                                }
+                            }
+                            if (haveDc) { keyPos = dcPos; keyLabel = "Bulkhead DC"; }
+                            else { keyPos = routeDoorPos; keyLabel = "Bulkhead door"; }
+                        }
+                        else { keyPos = routeDoorPos; keyLabel = "Door (key carried)"; }
+                    }
+
+                    std::vector<app::Vector3> keyPoints;
+                    float keyLength = 0;
+                    if (BuildPrepPath(dimension, playerNode, keyPos, keyPoints, keyLength))
+                    {
+                        if (prepPoints.size() >= 2 && keyPoints.size() > prepPoints.size()
+                            && Distance3(keyPoints.back(), prepPoints.back()) < 0.1f
+                            && Distance3(keyPoints[1], playerPos) < 2.0f)
+                            keyPoints.erase(keyPoints.begin() + 1);
+                        prepPoints = std::move(keyPoints);
+                        prepLabel = keyLabel;
+                        prepIdentity = neededId;
+                    }
+                    else { prepPoints.clear(); prepLabel.clear(); prepIdentity = 0; }
+                }
+                else if (GeneratorNeedsPower(needed))
                 {
                     bool held = false;
                     for (const auto& t : targets)
@@ -1467,6 +1597,14 @@ namespace ESP
             for (size_t k = 1; k < points.size(); ++k) length += Distance3(points[k-1], points[k]);
             return length;
         };
+        // One line per change, so a prep route that goes to the wrong place is visible immediately.
+        static std::string s_lastPrepLog;
+        if (prepLabel != s_lastPrepLog)
+        {
+            s_lastPrepLog = prepLabel;
+            il2cppi_log_write("Prep: " + (prepLabel.empty() ? std::string("(none)") : prepLabel));
+        }
+
         const float length = advance(mainPoints), prepLength = advance(prepPoints);
         std::lock_guard<std::mutex> lock(G::navMtx);
         navPathPoints = mainPoints; navPathLabel = mainLabel; navPathLength = length;
