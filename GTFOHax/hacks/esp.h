@@ -460,6 +460,20 @@ namespace ESP
     };
     extern std::vector<WorldPlacedRect> worldPlacedRects;
 
+    // One warden objective item with its graph distance from the player.
+    struct NavTarget
+    {
+        std::string label;
+        app::Vector3 position;
+        int32_t nodeDistance;
+        bool solved;
+        bool hasNode;
+    };
+    extern std::vector<NavTarget> navTargets;
+
+    // Rebuilds navTargets from the tracked objective items. Must run on the game thread.
+    void UpdateNavAssistant();
+
     // Position of a standalone generator: its locator beacon when the terminal item is bound,
     // otherwise the transform of its graphics component.
     bool GetGeneratorCorePosition(app::LG_PowerGenerator_Core* core, app::Vector3& out);

@@ -246,7 +246,9 @@ void Config::Save()
             {"WorldNearRadius", G::worldNearRadius},
             {"WorldLabelGap", G::worldLabelGap},
             {"WorldLabelAlignPx", G::worldLabelAlignPx},
-            {"WorldLabelAlign", G::worldLabelAlign},
+            {"WorldLabelAlign", G::worldLabelAlign},
+            {"NavAssistantEnabled", G::navAssistantEnabled},
+            {"NavUpdateIntervalMs", G::navUpdateIntervalMs},
 
 
             {"GodmodeToggleKey", Player::godmodeToggleKey},
@@ -322,7 +324,9 @@ void Config::Load()
         JSON_GET("WorldNearRadius", G::worldNearRadius);
         JSON_GET("WorldLabelGap", G::worldLabelGap);
         JSON_GET("WorldLabelAlignPx", G::worldLabelAlignPx);
-        JSON_GET("WorldLabelAlign", G::worldLabelAlign);
+        JSON_GET("WorldLabelAlign", G::worldLabelAlign);
+        JSON_GET("NavAssistantEnabled", G::navAssistantEnabled);
+        JSON_GET("NavUpdateIntervalMs", G::navUpdateIntervalMs);
 
 
         JSON_GET("GodmodeToggleKey", Player::godmodeToggleKey);

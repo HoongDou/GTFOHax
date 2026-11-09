@@ -41,7 +41,11 @@ namespace G {
     float worldNearRadius = 10.0f;
     int worldLabelGap = 2;
     int worldLabelAlignPx = 24;
-    int worldLabelAlign = 0;
+    int worldLabelAlign = 0;
+
+    bool navAssistantEnabled = false;
+    int navUpdateIntervalMs = 0;
+    std::mutex navMtx;
 
     // ESP Diagnostic
     bool espDiagnostic = false;

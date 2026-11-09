@@ -804,6 +804,12 @@ void RenderTabMisc()
     ImGui::Checkbox(I18N::T("misc_watermark"), &G::watermark);
     ImGui::Checkbox("ESP Diagnostic", &G::espDiagnostic);
     ImGui::SameLine();
+    ImGui::Checkbox("Objective assistant", &G::navAssistantEnabled);
+    ImGui::SameLine();
+    ImGui::PushItemWidth(120.0f);
+    ImGui::SliderInt("Nav refresh (ms)##navinterval", &G::navUpdateIntervalMs, 0, 2000);
+    ImGui::PopItemWidth();
+    ImGui::SameLine();
     if (ImGui::Button("Rescan world objects"))
         G::callbacks.push([] { ESP::Rescan(); });
     
@@ -1513,6 +1519,53 @@ void RenderAimbotESP()
     }
 }
 
+// Objective assistant HUD: objective items with graph distance from the player, unsolved first.
+void RenderNavAssistant()
+{
+    if (!G::navAssistantEnabled)
+        return;
+
+    std::vector<ESP::NavTarget> targets;
+    {
+        std::lock_guard<std::mutex> lock(G::navMtx);
+        targets = ESP::navTargets;
+    }
+    if (targets.empty())
+        return;
+
+    std::sort(targets.begin(), targets.end(), [](const ESP::NavTarget& a, const ESP::NavTarget& b) {
+        if (a.solved != b.solved)
+            return !a.solved;
+        if (a.hasNode != b.hasNode)
+            return a.hasNode;
+        return a.nodeDistance < b.nodeDistance;
+    });
+
+    ImGui::PushFont(G::espFont);
+    const float lineHeight = ImGui::GetTextLineHeight() + 3.0f;
+    float y = 90.0f;                                  // below the watermark
+    const float x = 12.0f;
+
+    const std::string header = "Objectives: " + std::to_string(targets.size());
+    ImGui::GetBackgroundDrawList()->AddRectFilled(
+        ImVec2(x - 5.0f, y - 2.0f), ImVec2(x + 260.0f, y + lineHeight * (float)(targets.size() + 1)),
+        IM_COL32(0, 0, 0, 75), 3.0f);
+    RenderESPText(ImVec2(x, y), IM_COL32(255, 255, 255, 255), IM_COL32(0, 0, 0, 255), header, false, false);
+    y += lineHeight;
+
+    for (const auto& target : targets)
+    {
+        std::string line = target.label;
+        line += target.hasNode ? ("  nodes " + std::to_string(target.nodeDistance)) : std::string("  nodes ?");
+        line += target.solved ? "  [done]" : "  [open]";
+
+        const ImU32 color = target.solved ? IM_COL32(140, 200, 140, 255) : IM_COL32(255, 220, 120, 255);
+        RenderESPText(ImVec2(x, y), color, IM_COL32(0, 0, 0, 255), line, false, false);
+        y += lineHeight;
+    }
+    ImGui::PopFont();
+}
+
 void RenderESP()
 {
     if (app::GameStateManager_get_CurrentStateName(NULL) != app::eGameStateName__Enum::InLevel)
@@ -1549,6 +1602,8 @@ void RenderESP()
         Aimbot::RenderBulletRays();  // Render magic bullet trajectory rays
 
     }
+
+    RenderNavAssistant();
 
     // ESP Diagnostic: one line every 2s listing every world list size. Toggle it in Misc; it is the
     // fastest way to tell "list empty" (registration problem) from "list full but nothing drawn".

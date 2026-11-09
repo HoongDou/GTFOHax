@@ -34,9 +34,10 @@ namespace ESP
     std::vector<WorldBulkheadDC> worldBulkheadDCs;
     std::vector<WorldTerminalItem> worldTerminals;
     std::vector<WorldGeneratorClusterRef> worldGeneratorClusters;
-    std::vector<WorldGeneratorCoreRef> worldGenerators;
-    std::vector<WorldStackItem> worldStackItems;
+    std::vector<WorldGeneratorCoreRef> worldGenerators;
+    std::vector<WorldStackItem> worldStackItems;
     std::vector<WorldPlacedRect> worldPlacedRects;
+    std::vector<NavTarget> navTargets;
 
     bool GetGeneratorPosition(app::LG_PowerGeneratorCluster* cluster, app::LG_PowerGenerator_Core* generator, int index, app::Vector3& out)
     {
@@ -343,6 +344,154 @@ namespace ESP
         }
         if (logged == 0)
             log += std::string(" {no-class-with-") + keyword + "}";
+    }
+
+    // Objective items are the ones the game marks with m_isWardenObjective (HSU, generators, carry
+    // items); each carries its own solved flag, so no objective data blocks are needed.
+    // Throttled on purpose: GetDistanceBetweenToNodes runs a graph search, and doing that per target
+    // per frame is what made this expensive on a slow machine. Recompute only when the player's
+    // course node changed or every 400ms.
+    void UpdateNavAssistant()
+    {
+        if (!G::navAssistantEnabled || !G::localPlayer)
+            return;
+
+        const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
+        app::AIG_CourseNode* playerNode = nullptr;
+        const bool playerNodeOk =
+            app::AIG_CourseNode_TryGetCourseNode(dimension, G::localPlayer->fields._.m_position, 8.0f, &playerNode, NULL)
+            && playerNode != nullptr;
+
+        static app::AIG_CourseNode* s_lastPlayerNode = nullptr;
+        static ULONGLONG s_lastRun = 0;
+        static bool s_loggedMissingNode = false;
+        const ULONGLONG now = GetTickCount64();
+
+        if (!playerNodeOk && !s_loggedMissingNode)
+        {
+            s_loggedMissingNode = true;
+            il2cppi_log_write("NavAssist: player course node not found");
+        }
+
+        const ULONGLONG interval = (ULONGLONG)(G::navUpdateIntervalMs < 0 ? 0 : G::navUpdateIntervalMs);
+        const bool nodeChanged = (playerNode != s_lastPlayerNode);
+        if (interval > 0 && !nodeChanged && now - s_lastRun < interval)
+            return;
+        s_lastRun = now;
+        s_lastPlayerNode = playerNode;
+
+        std::vector<NavTarget> targets;
+
+        auto addTarget = [&](const char* kind, const std::string& key, int32_t serial,
+                             const app::Vector3& position, bool solved) {
+            NavTarget target{};
+            target.label = kind;
+            if (!key.empty())
+                target.label += " " + key;
+            if (serial > 0)
+                target.label += " #" + std::to_string(serial);
+            target.position = position;
+            target.solved = solved;
+            target.hasNode = false;
+            target.nodeDistance = -1;
+
+            if (playerNodeOk)
+            {
+                app::AIG_CourseNode* node = nullptr;
+                if (app::AIG_CourseNode_TryGetCourseNode(dimension, position, 8.0f, &node, NULL) && node)
+                {
+                    target.hasNode = true;
+                    target.nodeDistance = app::AIG_CourseGraph_GetDistanceBetweenToNodes(playerNode, node, NULL);
+                }
+            }
+            targets.push_back(std::move(target));
+        };
+
+        {
+            std::lock_guard<std::mutex> lock(G::worldHSUMtx);
+            for (auto& item : worldHSUItems)
+            {
+                if (!item.alive() || !item.hsuItem || !item.hsuItem->fields.m_isWardenObjective)
+                    continue;
+                addTarget("HSU", il2cppi_to_string(item.hsuItem->fields.m_itemKey),
+                    item.hsuItem->fields.m_serialNumber, item.position,
+                    item.hsuItem->fields._ObjectiveItemSolved_k__BackingField);
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(G::worldCarryMtx);
+            for (auto& item : worldCarryItems)
+            {
+                if (!item.alive() || !item.carryItem || !item.carryItem->fields.m_isWardenObjective)
+                    continue;
+                addTarget("Carry", il2cppi_to_string(item.carryItem->fields.m_itemKey),
+                    item.carryItem->fields.m_serialNumber, item.state.placement.position,
+                    item.carryItem->fields._ObjectiveItemSolved_k__BackingField);
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(G::worldGeneratorMtx);
+            for (auto& clusterRef : worldGeneratorClusters)
+            {
+                auto cluster = clusterRef.cluster;
+                if (!cluster || !clusterRef.alive() || !cluster->fields.m_generators)
+                    continue;
+                const int count = static_cast<int>(cluster->fields.m_generators->max_length);
+                for (int i = 0; i < count; i++)
+                {
+                    auto generator = cluster->fields.m_generators->vector[i];
+                    if (!generator || !generator->fields.m_isWardenObjective)
+                        continue;
+                    app::Vector3 position;
+                    if (!GetGeneratorPosition(cluster, generator, i, position))
+                        continue;
+                    addTarget("Generator", il2cppi_to_string(generator->fields.m_itemKey),
+                        generator->fields.m_serialNumber, position,
+                        generator->fields._ObjectiveItemSolved_k__BackingField);
+                }
+            }
+            for (auto& coreRef : worldGenerators)
+            {
+                auto core = coreRef.core;
+                if (!core || !coreRef.alive() || !core->fields.m_isWardenObjective)
+                    continue;
+                app::Vector3 position;
+                if (!GetGeneratorCorePosition(core, position))
+                    continue;
+                addTarget("Generator", il2cppi_to_string(core->fields.m_itemKey),
+                    core->fields.m_serialNumber, position,
+                    core->fields._ObjectiveItemSolved_k__BackingField);
+            }
+        }
+
+        // The exit is an ElevatorShaftLanding; its security scan align is the actual walk-to point.
+        {
+            std::string log;
+            auto type = FindType("ElevatorShaftLanding", log);
+            if (type)
+            {
+                auto objects = app::Object_1_FindObjectsOfType(type, NULL);
+                if (objects)
+                {
+                    for (uint32_t i = 0; i < objects->max_length; i++)
+                    {
+                        auto landing = reinterpret_cast<app::ElevatorShaftLanding*>(objects->vector[i]);
+                        if (!landing || !landing->fields.m_securityScanAlign)
+                            continue;
+                        const app::Vector3 position =
+                            app::Transform_get_position(landing->fields.m_securityScanAlign, NULL);
+                        if (position.x == 0.0f && position.y == 0.0f && position.z == 0.0f)
+                            continue;
+                        addTarget("Exit", "", 0, position, false);
+                    }
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(G::navMtx);
+        navTargets = std::move(targets);
     }
 
     void Rescan()

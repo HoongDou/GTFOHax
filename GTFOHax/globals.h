@@ -70,6 +70,14 @@ namespace G {
     // left (or right) edge, so a stack reads as a block instead of a ragged one.
     extern int worldLabelAlign;
 
+    // Objective assistant: for every warden objective item we already track, its node distance from
+    // the player and whether it is solved. Off by default.
+    extern bool navAssistantEnabled;
+    // 0 = recompute every frame. Raise it on a weak machine: GetDistanceBetweenToNodes runs a graph
+    // search per objective.
+    extern int navUpdateIntervalMs;
+    extern std::mutex navMtx;
+
     // ESP Diagnostic
     extern bool espDiagnostic;
 

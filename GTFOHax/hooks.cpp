@@ -1396,6 +1396,7 @@ void Hooks::hkLocalPlayerAgent_LateUpdate(app::LocalPlayerAgent* __this, MethodI
 
     Enemy::RefreshEnemyAgents();
     Enemy::UpdateEnemyVisibility();
+    ESP::UpdateNavAssistant();
 }
 
 HRESULT __stdcall Hooks::hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags)
