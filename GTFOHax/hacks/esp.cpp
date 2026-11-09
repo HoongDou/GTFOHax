@@ -10,6 +10,9 @@
 
 namespace ESP
 {
+    enum class DoorRouteState { Passable, Prerequisite, Unknown, Blocked };
+    enum class RouteSearchResult { Found, NoPath, Unknown };
+    static DoorRouteState ClassifyPortal(void* portal);
     static app::AIG_CourseNode* PlayerCourseNode();   // defined with the field helpers below
     static int32_t ListSizeOf(void* list);
     static float   PortalExtraCost(void* portal);
@@ -753,8 +756,11 @@ namespace ESP
     static bool FindCoursePath(app::AIG_CourseNode* from, app::AIG_CourseNode* to,
                                std::vector<app::AIG_CourseNode*>& outChain, float& outLength,
                                std::vector<void*>* outPortals = nullptr,
-                               int* outVisited = nullptr, bool reachableOnly = false)
+                               int* outVisited = nullptr, bool reachableOnly = false, RouteSearchResult* result = nullptr)
     {
+        if (result) *result = RouteSearchResult::Unknown;
+        outChain.clear();
+        if (outPortals) outPortals->clear();
         if (!from || !to)
             return false;
 
@@ -800,14 +806,10 @@ namespace ESP
                 if (other == node || (nodeA != node && nodeB != node))
                     continue;
 
-                if (reachableOnly)
-                {
-                    bool breakable = true;
-                    const int status = DoorStatusOf(portal, breakable);
-                    if (NeededGeneratorForPortal(portal) || status == 2 || status == 15
-                        || (!breakable && status >= 3 && status <= 8))
-                        continue;
-                }
+                const auto state = ClassifyPortal(portal);
+                if (state == DoorRouteState::Blocked
+                    || (reachableOnly && state != DoorRouteState::Passable))
+                    continue;
                 // Main routing can show prerequisites; prep routing must not cross them.
                 const float weight = Distance3(nodePos, app::AIG_CourseNode_get_Position(other, NULL))
                                    + PortalExtraCost(portal);
@@ -828,7 +830,11 @@ namespace ESP
         if (outVisited)
             *outVisited = visited;
         if (!found)
+        {
+            if (result) *result = visited >= 4096 ? RouteSearchResult::Unknown : RouteSearchResult::NoPath;
             return false;
+        }
+        if (result) *result = RouteSearchResult::Found;
 
         outChain.clear();
         for (auto* walk = to; walk; walk = parent[walk])
@@ -936,7 +942,7 @@ namespace ESP
 
     static bool DoorStatusIsPassable(int status)
     {
-        return status <= 0 || status == 9 || status == 10 || status == 11;
+        return status == 1 || status == 9 || status == 10 || status == 11 || status == 16;
     }
 
     // The key card requirement is deliberately NOT assumed away: a key can sit on a teammate we have
@@ -944,7 +950,7 @@ namespace ESP
     // that cannot be opened by walking up to them keep the heavy penalty.
     static bool DoorStatusNeedsKey(int status)
     {
-        return status == 3 || status == 4 || status == 5 || status == 6 || status == 7;
+        return status == 3;
     }
 
     // Additive instead of multiplicative: a closed door should cost a few metres of equivalent detour,
@@ -1001,6 +1007,23 @@ namespace ESP
             || DoorStatusIsPassable(DoorStatusOf(portal, breakable)))
             return nullptr;
         return generator;
+    }
+
+    static DoorRouteState ClassifyPortal(void* portal)
+    {
+        if (!portal) return DoorRouteState::Unknown;
+        bool breakable = true;
+        const int status = DoorStatusOf(portal, breakable);
+        if (status == 2 || status == 7) return DoorRouteState::Blocked;
+        if (status == 3 || status == 4 || status == 5 || status == 6 || status == 8 || status == 15)
+            return DoorRouteState::Prerequisite;
+        if (status == 12 || status == 13 || status == 14)
+            return breakable ? DoorRouteState::Passable : DoorRouteState::Unknown;
+        if (DoorStatusIsPassable(status)) return DoorRouteState::Passable;
+        // A portal with no physical door is an ordinary graph connection.
+        if (!FieldPtrOf(portal, "m_door") && !FieldPtrOf(portal, "m_gate"))
+            return DoorRouteState::Passable;
+        return DoorRouteState::Unknown;
     }
 
     // What a blocking door still needs, read from LG_SecurityDoor_Locks:
