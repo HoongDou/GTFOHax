@@ -10,7 +10,7 @@
 
 namespace ESP
 {
-    enum class DoorRouteState { Passable, Prerequisite, Unknown, Blocked };
+    enum class DoorRouteState { Passable, Prerequisite, Scan, Unknown, Blocked };
     enum class RouteSearchResult { Found, NoPath, Unknown };
     static DoorRouteState ClassifyPortal(void* portal);
     static app::AIG_CourseNode* PlayerCourseNode();   // defined with the field helpers below
@@ -968,14 +968,17 @@ namespace ESP
     // that cannot be opened by walking up to them keep the heavy penalty.
     static bool DoorStatusNeedsKey(int status)
     {
-        return status == 3 || status == 6 || status == 7;
+        return status == 3;
     }
 
     // Additive instead of multiplicative: a closed door should cost a few metres of equivalent detour,
     // not scale a whole 40 m edge into 60 m, which is what made routes swing wide.
     static float PortalExtraCost(void* portal)
     {
-        // Passable as far as routing is concerned (which now includes scan-only doors): no penalty.
+        bool glueBreakable = true;
+        const int glueStatus = DoorStatusOf(portal, glueBreakable);
+        if (glueStatus == 12 || glueStatus == 13 || glueStatus == 14) return 10.0f;
+        // Scan doors remain routable but are not physically open.
         if (ClassifyPortal(portal) == DoorRouteState::Passable)
             return 0.0f;
         bool breakable = true;
@@ -1039,12 +1042,11 @@ namespace ESP
         // A chained-puzzle door only needs a scan at the door itself: you can walk through it, so it must
         // not be a prerequisite (nothing to fetch) nor count as a blocked door on the cyan route.
         if (status == 4 || status == 5 || status == 8)
-            return DoorRouteState::Passable;
+            return DoorRouteState::Scan;
         if (status == 3 || status == 6 || status == 15)
             return DoorRouteState::Prerequisite;
-            return DoorRouteState::Prerequisite;
         if (status == 12 || status == 13 || status == 14)
-            return breakable ? DoorRouteState::Passable : DoorRouteState::Unknown;
+            return DoorRouteState::Passable;
         if (DoorStatusIsPassable(status)) return DoorRouteState::Passable;
         // A portal with no physical door is an ordinary graph connection.
         if (!FieldPtrOf(portal, "m_door") && !FieldPtrOf(portal, "m_gate"))
