@@ -468,6 +468,11 @@ namespace ESP
         int32_t nodeDistance;
         bool solved;
         bool hasNode;
+        bool held;          // somebody (me or a teammate) is carrying it right now
+        bool isCell;        // Physical CELL identity, independent of main objective membership.
+        bool mainObjective = true;
+        uintptr_t identity = 0;
+        app::AIG_CourseNode* node = nullptr;
     };
     extern std::vector<NavTarget> navTargets;
 
@@ -498,6 +503,12 @@ namespace ESP
     extern float navPathLength;
     extern int navPathDoors;
     extern int navPathLockedDoors;
+
+    // Secondary route: a door on the main route needs a generator powered, so the prep route points at
+    // the cell to fetch (or at that generator once a cell is already carried).
+    extern std::vector<app::Vector3> navPrepPathPoints;
+    extern std::string navPrepPathLabel;
+    extern float navPrepPathLength;
 
     // Rebuilds navPathPoints. Game thread only; throttled internally.
     void UpdateNavPath();

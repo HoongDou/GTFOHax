@@ -803,15 +803,14 @@ void RenderTabMisc()
 
     ImGui::Checkbox(I18N::T("misc_watermark"), &G::watermark);
     ImGui::Checkbox("ESP Diagnostic", &G::espDiagnostic);
-    ImGui::SameLine();
+
+    // Navigation controls get their own block instead of being squeezed onto one line.
     ImGui::Checkbox("Objective assistant", &G::navAssistantEnabled);
-    ImGui::SameLine();
+    ImGui::PushItemWidth(180.0f);
+    ImGui::SliderInt("Nav refresh (ms, 0 = 100ms)##navinterval", &G::navUpdateIntervalMs, 0, 2000);
+    ImGui::PopItemWidth();
     if (ImGui::Button("Dump nav graph"))
         G::callbacks.push([] { ESP::DumpNavGraph(); });
-    ImGui::SameLine();
-    ImGui::PushItemWidth(120.0f);
-    ImGui::SliderInt("Nav refresh (ms)##navinterval", &G::navUpdateIntervalMs, 0, 2000);
-    ImGui::PopItemWidth();
     ImGui::SameLine();
     if (ImGui::Button("Rescan world objects"))
         G::callbacks.push([] { ESP::Rescan(); });
@@ -1533,6 +1532,9 @@ void RenderNavPath()
     float length = 0.0f;
     int doors = 0;
     int lockedDoors = 0;
+    std::vector<app::Vector3> prepPoints;
+    std::string prepLabel;
+    float prepLength = 0.0f;
     {
         std::lock_guard<std::mutex> lock(G::navMtx);
         points = ESP::navPathPoints;
@@ -1540,9 +1542,17 @@ void RenderNavPath()
         length = ESP::navPathLength;
         doors = ESP::navPathDoors;
         lockedDoors = ESP::navPathLockedDoors;
+        prepPoints = ESP::navPrepPathPoints;
+        prepLabel = ESP::navPrepPathLabel;
+        prepLength = ESP::navPrepPathLength;
     }
-    if (points.size() < 2)
+    if (points.size() < 2 && prepPoints.size() < 2)
         return;
+
+    // The route is rebuilt every 500ms, but the first point must follow the player every frame -
+    // otherwise the line visibly lags behind and looks stuttery even at high frame rates.
+    if (G::localPlayer && !points.empty())
+        points.front() = G::localPlayer->fields._.m_position;
 
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
     const ImU32 lineColor = IM_COL32(80, 200, 255, 220);
@@ -1556,8 +1566,35 @@ void RenderNavPath()
         draw->AddCircleFilled(a, 2.0f, lineColor);
     }
 
+    // Secondary route in a different colour: the cell (or generator) that unlocks a door on the way.
+    if (!prepLabel.empty() && prepPoints.size() >= 2)
+    {
+        if (G::localPlayer)
+            prepPoints.front() = G::localPlayer->fields._.m_position;
+
+        const ImU32 prepColor = IM_COL32(255, 170, 60, 220);
+        for (size_t i = 1; i < prepPoints.size(); i++)
+        {
+            ImVec2 a, b;
+            if (!Math::WorldToScreen(prepPoints[i - 1], a) || !Math::WorldToScreen(prepPoints[i], b))
+                continue;
+            draw->AddLine(a, b, prepColor, 2.0f);
+            draw->AddCircleFilled(a, 2.0f, prepColor);
+        }
+
+        ImVec2 prepEnd;
+        if (Math::WorldToScreen(prepPoints.back(), prepEnd))
+        {
+            draw->AddCircle(prepEnd, 7.0f, prepColor, 12, 2.0f);
+            ImGui::PushFont(G::espFont);
+            RenderESPText(ImVec2(prepEnd.x, prepEnd.y + 12.0f), prepColor, IM_COL32(0, 0, 0, 255),
+                "PREP " + prepLabel + "  " + std::to_string((int)llround(prepLength)) + "m", true, false);
+            ImGui::PopFont();
+        }
+    }
+
     ImVec2 endScreen;
-    if (Math::WorldToScreen(points.back(), endScreen))
+    if (!points.empty() && Math::WorldToScreen(points.back(), endScreen))
     {
         draw->AddCircle(endScreen, 8.0f, lineColor, 12, 2.0f);
         if (!label.empty())

@@ -5,15 +5,27 @@
 #include <functional>
 #include <algorithm>
 #include <queue>
+#include <unordered_set>
+#include <cfloat>
 
 namespace ESP
 {
     static app::AIG_CourseNode* PlayerCourseNode();   // defined with the field helpers below
     static int32_t ListSizeOf(void* list);
-    static float   PortalCostMultiplier(void* portal);
+    static float   PortalExtraCost(void* portal);
+    static std::string HolderOf(void* item);
     static void*   ListItemOf(void* list, int32_t index);
     static bool  FieldBoolOf(void* object, const char* fieldName);
+    static int32_t FieldIntOf(void* object, const char* fieldName);
+    static app::LG_PowerGenerator_Core* NeededGeneratorForPortal(void* portal);
+    static int DoorStatusOf(void* portal, bool& breakable);
+    static bool GeneratorNeedsPower(app::LG_PowerGenerator_Core* generator);
+    static bool BuildPrepPath(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* fromNode,
+                              const app::Vector3& targetPos, std::vector<app::Vector3>& outPoints, float& outLength,
+                              app::AIG_CourseNode* knownTarget = nullptr, float* outCost = nullptr);
     static float Distance3(const app::Vector3& a, const app::Vector3& b);
+    static void* FieldPtrOf(void* object, const char* fieldName);
+    static void ForEachDictEntry(void* dictionary, const std::function<void(uint8_t*)>& callback);
 
     std::map<std::string, std::string> espItemsReverse;
 
@@ -49,6 +61,7 @@ namespace ESP
     std::vector<WorldStackItem> worldStackItems;
     std::vector<WorldPlacedRect> worldPlacedRects;
     std::vector<NavTarget> navTargets;
+    static app::eDimensionIndex__Enum navTargetDimension = static_cast<app::eDimensionIndex__Enum>(0);
 
     bool GetGeneratorPosition(app::LG_PowerGeneratorCluster* cluster, app::LG_PowerGenerator_Core* generator, int index, app::Vector3& out)
     {
@@ -357,16 +370,24 @@ namespace ESP
             log += std::string(" {no-class-with-") + keyword + "}";
     }
 
-    // Objective items are the ones the game marks with m_isWardenObjective (HSU, generators, carry
-    // items); each carries its own solved flag, so no objective data blocks are needed.
-    // Throttled on purpose: GetDistanceBetweenToNodes runs a graph search, and doing that per target
-    // per frame is what made this expensive on a slow machine. Recompute only when the player's
-    // course node changed or every 400ms.
+    // Build targets from active objective registrations; share one distance traversal per refresh.
     void UpdateNavAssistant()
     {
         if (!G::navAssistantEnabled || !G::localPlayer)
             return;
 
+        static ULONGLONG lastPoll = 0;
+        static void* lastPlayer = nullptr;
+        static auto lastDimension = G::localPlayer->fields._.m_dimensionIndex;
+        const bool contextChanged = lastPlayer != G::localPlayer
+            || lastDimension != G::localPlayer->fields._.m_dimensionIndex;
+        lastPlayer = G::localPlayer;
+        lastDimension = G::localPlayer->fields._.m_dimensionIndex;
+        const ULONGLONG pollNow = GetTickCount64();
+        const ULONGLONG pollInterval = static_cast<ULONGLONG>((std::max)(100, G::navUpdateIntervalMs));
+        if (!contextChanged && pollNow - lastPoll < pollInterval)
+            return;
+        lastPoll = pollNow;
         const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
         app::AIG_CourseNode* playerNode = PlayerCourseNode();
         const bool playerNodeOk = playerNode != nullptr;
@@ -390,30 +411,87 @@ namespace ESP
                 il2cppi_log_write("AutoRescan: world lists empty, rebuilding (" + std::to_string(s_autoRescans) + "/5)");
                 Rescan();
             }
+            else if (items > 0 || carry > 0 || hsu > 0)
+            {
+                // Lists are populated again: reset the budget so the next mid-level injection (a new
+                // level, or a re-inject) gets its own attempts. Without this the counter stays at 5
+                // forever and auto-rescan silently stops working.
+                s_autoRescans = 0;
+                s_lastAutoRescan = 0;
+            }
         }
 
-        static app::AIG_CourseNode* s_lastPlayerNode = nullptr;
-        static ULONGLONG s_lastRun = 0;
-        static bool s_loggedMissingNode = false;
-        const ULONGLONG now = GetTickCount64();
-
-        if (!playerNodeOk && !s_loggedMissingNode)
+        std::string managerLog;
+        auto managerClass = FindGameClass("WardenObjectiveManager", managerLog);
+        auto managerStatics = managerClass
+            ? reinterpret_cast<app::WardenObjectiveManager__StaticFields*>(managerClass->static_fields) : nullptr;
+        auto manager = managerStatics ? managerStatics->Current : nullptr;
+        std::unordered_set<void*> requiredItems;
+        auto collect = [&](void* dictionary, bool collection) {
+            ForEachDictEntry(dictionary, [&](uint8_t* entry) {
+                const auto layer = static_cast<app::LG_LayerType__Enum>(entry[8]);
+                const int chain = *reinterpret_cast<int32_t*>(entry + 12);
+                if (chain != app::WardenObjectiveManager_GetCurrentChainIndex(layer, NULL))
+                    return;
+                void* value = *reinterpret_cast<void**>(entry + 16);
+                if (!collection)
+                    requiredItems.insert(value);
+                else
+                    for (int i = 0; i < ListSizeOf(value); ++i)
+                        requiredItems.insert(ListItemOf(value, i));
+            });
+        };
+        if (manager)
         {
-            s_loggedMissingNode = true;
-            il2cppi_log_write("NavAssist: player course node not found");
+            collect(manager->fields.m_wardenObjectiveItem, false);
+            collect(manager->fields.m_objectiveItemCollection, true);
         }
 
-        const ULONGLONG interval = (ULONGLONG)(G::navUpdateIntervalMs < 0 ? 0 : G::navUpdateIntervalMs);
-        const bool nodeChanged = (playerNode != s_lastPlayerNode);
-        if (interval > 0 && !nodeChanged && now - s_lastRun < interval)
-            return;
-        s_lastRun = now;
-        s_lastPlayerNode = playerNode;
+        // PowerCellDistribution(7) and CentralGeneratorCluster(9) are the "carry cells into the
+        // generator" objectives. During those, cells stop being the thing you walk to as soon as
+        // somebody picks one up - from then on the generator is the destination.
+        bool powerCellObjective = false;
+        bool powerCellIsMainObjective = false;
+        if (manager)
+        {
+            ForEachDictEntry(manager->fields.m_activeWardenObjectives, [&](uint8_t* entry) {
+                void* block = *reinterpret_cast<void**>(entry + 16);
+                if (!block)
+                    return;
+                const int type = FieldIntOf(block, "<Type>k__BackingField");
+                if (type != 7 && type != 9)
+                    return;
+                powerCellObjective = true;
+                // Layer 0 is the main layer (LG_LayerType.MainLayer); only then may a cell be the
+                // cyan route's own destination.
+                if (*reinterpret_cast<uint8_t*>(entry + 8) == 0)
+                    powerCellIsMainObjective = true;
+            });
+        }
 
+        // Traverse once per refresh, rather than search separately for every target.
+        std::unordered_map<app::AIG_CourseNode*, int> hops;
+        std::queue<app::AIG_CourseNode*> pending;
+        if (playerNode) { hops[playerNode] = 0; pending.push(playerNode); }
+        while (!pending.empty() && hops.size() <= 4096)
+        {
+            auto node = pending.front(); pending.pop();
+            auto portals = FieldPtrOf(node, "m_portals");
+            for (int i = 0; i < ListSizeOf(portals); ++i)
+            {
+                auto portal = ListItemOf(portals, i);
+                auto a = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(portal, "m_nodeA"));
+                auto b = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(portal, "m_nodeB"));
+                auto other = a == node ? b : (b == node ? a : nullptr);
+                if (other && hops.emplace(other, hops[node] + 1).second)
+                    pending.push(other);
+            }
+        }
         std::vector<NavTarget> targets;
 
         auto addTarget = [&](const char* kind, const std::string& key, int32_t serial,
-                             const app::Vector3& position, bool solved) {
+                             const app::Vector3& position, bool solved, bool held = false, bool isCell = false,
+                             bool mainObjective = true, uintptr_t identity = 0) {
             NavTarget target{};
             target.label = kind;
             if (!key.empty())
@@ -422,6 +500,10 @@ namespace ESP
                 target.label += " #" + std::to_string(serial);
             target.position = position;
             target.solved = solved;
+            target.held = held;
+            target.isCell = isCell;
+            target.mainObjective = mainObjective;
+            target.identity = identity;
             target.hasNode = false;
             target.nodeDistance = -1;
 
@@ -436,8 +518,10 @@ namespace ESP
                 }
                 if (node)
                 {
-                    target.hasNode = true;
-                    target.nodeDistance = app::AIG_CourseGraph_GetDistanceBetweenToNodes(playerNode, node, NULL);
+                    target.node = node;
+                    const auto it = hops.find(node);
+                    target.hasNode = it != hops.end();
+                    if (target.hasNode) target.nodeDistance = it->second;
                 }
             }
             targets.push_back(std::move(target));
@@ -447,9 +531,10 @@ namespace ESP
             std::lock_guard<std::mutex> lock(G::worldHSUMtx);
             for (auto& item : worldHSUItems)
             {
-                if (!item.alive() || !item.hsuItem || !item.hsuItem->fields.m_isWardenObjective)
+                if (!item.alive() || !item.hsuItem || requiredItems.count(item.hsuItem) == 0)
                     continue;
-                addTarget("HSU", il2cppi_to_string(item.hsuItem->fields.m_itemKey),
+                addTarget("HSU",
+                    il2cppi_to_string(item.hsuItem->fields.m_itemKey) + HolderOf(item.hsuItem),
                     item.hsuItem->fields.m_serialNumber, item.position,
                     FieldBoolOf(item.hsuItem, "_ObjectiveItemSolved_k__BackingField"));
             }
@@ -459,13 +544,21 @@ namespace ESP
             std::lock_guard<std::mutex> lock(G::worldCarryMtx);
             for (auto& item : worldCarryItems)
             {
-                // Carry items are what "retrieve the big items" objectives ask for; they are not
-                // always flagged with m_isWardenObjective, so list them all and use the solved flag.
                 if (!item.alive() || !item.carryItem)
                     continue;
-                addTarget("Carry", il2cppi_to_string(item.carryItem->fields.m_itemKey),
-                    item.carryItem->fields.m_serialNumber, item.state.placement.position,
-                    FieldBoolOf(item.carryItem, "_ObjectiveItemSolved_k__BackingField"));
+
+                const std::string itemKey = il2cppi_to_string(item.carryItem->fields.m_itemKey);
+                const bool isCell = itemKey.find("CELL") != std::string::npos;
+                const bool registered = requiredItems.count(item.carryItem) != 0;
+                const bool mainObjective = !isCell || powerCellIsMainObjective;
+                if (!registered && !isCell)
+                    continue;
+                const bool held = app::CarryItemPickup_Core_get_PickedUpByPlayer(item.carryItem, NULL) != nullptr;
+                const bool solved = app::CarryItemPickup_Core_get_ObjectiveItemSolved(item.carryItem, NULL)
+                    || (isCell && app::CarryItemPickup_Core_get_IsLinkedToMachine(item.carryItem, NULL));
+                addTarget("Carry", itemKey + HolderOf(item.carryItem), item.carryItem->fields.m_serialNumber,
+                    item.state.placement.position, solved, held, isCell, mainObjective,
+                    reinterpret_cast<uintptr_t>(item.carryItem));
             }
         }
 
@@ -480,7 +573,7 @@ namespace ESP
                 for (int i = 0; i < count; i++)
                 {
                     auto generator = cluster->fields.m_generators->vector[i];
-                    if (!generator || !generator->fields.m_isWardenObjective)
+                    if (!generator || (!powerCellObjective && requiredItems.count(generator) == 0))
                         continue;
                     app::Vector3 position;
                     if (!GetGeneratorPosition(cluster, generator, i, position))
@@ -493,7 +586,7 @@ namespace ESP
             for (auto& coreRef : worldGenerators)
             {
                 auto core = coreRef.core;
-                if (!core || !coreRef.alive() || !core->fields.m_isWardenObjective)
+                if (!core || !coreRef.alive() || (!powerCellObjective && requiredItems.count(core) == 0))
                     continue;
                 app::Vector3 position;
                 if (!GetGeneratorCorePosition(core, position))
@@ -504,32 +597,21 @@ namespace ESP
             }
         }
 
-        // The exit is an ElevatorShaftLanding; its security scan align is the actual walk-to point.
+        // The manager owns extraction selection; the spawn elevator is not always the exit.
+        if (manager && managerStatics)
         {
-            std::string log;
-            auto type = FindType("ElevatorShaftLanding", log);
-            if (type)
-            {
-                auto objects = app::Object_1_FindObjectsOfType(type, NULL);
-                if (objects)
-                {
-                    for (uint32_t i = 0; i < objects->max_length; i++)
-                    {
-                        auto landing = reinterpret_cast<app::ElevatorShaftLanding*>(objects->vector[i]);
-                        if (!landing || !landing->fields.m_securityScanAlign)
-                            continue;
-                        const app::Vector3 position =
-                            app::Transform_get_position(landing->fields.m_securityScanAlign, NULL);
-                        if (position.x == 0.0f && position.y == 0.0f && position.z == 0.0f)
-                            continue;
-                        addTarget("Exit", "", 0, position, false);
-                    }
-                }
-            }
+            const auto layer = managerStatics->_LocalPlayerLayer_k__BackingField;
+            const bool customExit = static_cast<int>(app::WardenObjectiveManager_WinCondition(layer, NULL)) == 1;
+            void* exit = customExit ? static_cast<void*>(managerStatics->m_customGeoExitWinConditionItem)
+                                    : static_cast<void*>(managerStatics->m_elevatorExitWinConditionItem);
+            auto align = reinterpret_cast<app::Transform*>(FieldPtrOf(exit, "m_securityScanAlign"));
+            if (align && IsUnityObjectAlive(align))
+                addTarget("Exit", "", 0, app::Transform_get_position(align, NULL), false);
         }
 
         std::lock_guard<std::mutex> lock(G::navMtx);
         navTargets = std::move(targets);
+        navTargetDimension = dimension;
     }
 
     // ---- runtime field helpers: ask il2cpp for offsets instead of compiling them in ----
@@ -579,27 +661,20 @@ namespace ESP
         const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
         const app::Vector3 position = G::localPlayer->fields._.m_position;
 
-        app::AIG_CourseNode* sampled = nullptr;
-        for (float sample : { 8.0f, 20.0f, 40.0f })
-        {
-            if (app::AIG_CourseNode_TryGetCourseNode(dimension, position, sample, &sampled, NULL) && sampled)
-                break;
-            sampled = nullptr;
-        }
-
         auto field = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(G::localPlayer, "<CourseNode>k__BackingField"));
         if (!field)
             field = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(G::localPlayer, "_CourseNode_k__BackingField"));
-
-        app::AIG_CourseNode* chosen = sampled;
-        if (field && sampled)
+        app::AIG_CourseNode* sampled = nullptr;
+        if (!field)
         {
-            const float fieldDist = Distance3(app::AIG_CourseNode_get_Position(field, NULL), position);
-            const float sampledDist = Distance3(app::AIG_CourseNode_get_Position(sampled, NULL), position);
-            chosen = (fieldDist <= sampledDist) ? field : sampled;   // nearest wins
+            for (float sample : { 8.0f, 20.0f, 40.0f })
+            {
+                if (app::AIG_CourseNode_TryGetCourseNode(dimension, position, sample, &sampled, NULL) && sampled)
+                    break;
+                sampled = nullptr;
+            }
         }
-        else if (field)
-            chosen = field;
+        app::AIG_CourseNode* chosen = field ? field : sampled;
 
         static int s_logged = 0;
         if (s_logged < 3)
@@ -638,7 +713,7 @@ namespace ESP
     static bool FindCoursePath(app::AIG_CourseNode* from, app::AIG_CourseNode* to,
                                std::vector<app::AIG_CourseNode*>& outChain, float& outLength,
                                std::vector<void*>* outPortals = nullptr,
-                               int* outVisited = nullptr)
+                               int* outVisited = nullptr, bool reachableOnly = false)
     {
         if (!from || !to)
             return false;
@@ -666,6 +741,7 @@ namespace ESP
             if (cost > dist[node])
                 continue;
             visited++;
+            if (node == to) { found = true; break; }
 
             auto portals = FieldPtrOf(node, "m_portals");
             const int32_t portalCount = ListSizeOf(portals);
@@ -681,12 +757,20 @@ namespace ESP
                 if (!nodeA || !nodeB)
                     continue;
                 app::AIG_CourseNode* other = (nodeA == node) ? nodeB : nodeA;
-                if (other == node)
+                if (other == node || (nodeA != node && nodeB != node))
                     continue;
 
-                // Closed doors are a soft penalty: breakable ones 1.5x, security 3x, unopenable 6x.
+                if (reachableOnly)
+                {
+                    bool breakable = true;
+                    const int status = DoorStatusOf(portal, breakable);
+                    if (NeededGeneratorForPortal(portal) || status == 2 || status == 15
+                        || (!breakable && status >= 3 && status <= 8))
+                        continue;
+                }
+                // Main routing can show prerequisites; prep routing must not cross them.
                 const float weight = Distance3(nodePos, app::AIG_CourseNode_get_Position(other, NULL))
-                                   * PortalCostMultiplier(portal);
+                                   + PortalExtraCost(portal);
                 const float next = cost + weight;
 
                 auto it = dist.find(other);
@@ -696,8 +780,7 @@ namespace ESP
                     parent[other] = node;
                     parentPortal[other] = portal;
                     queue.push({ next, other });
-                    if (other == to)
-                        found = true;
+
                 }
             }
         }
@@ -730,6 +813,21 @@ namespace ESP
         return true;
     }
 
+    // Who is carrying this item right now. The game shows the same information for key cards and
+    // bulkhead keys, which matters because the key is often on a teammate, not on the local player.
+    static std::string HolderOf(void* item)
+    {
+        if (!item)
+            return std::string();
+        auto holder = reinterpret_cast<app::PlayerAgent*>(FieldPtrOf(item, "<PickedUpByPlayer>k__BackingField"));
+        if (!holder)
+            return std::string();
+        std::string name = il2cppi_to_string(app::PlayerAgent_get_PlayerName(holder, NULL));
+        if (name.empty())
+            name = "someone";
+        return " held:" + name;
+    }
+
     static bool FieldByteOf(void* object, const char* fieldName, uint8_t& out)
     {
         auto field = FieldOf(object, fieldName);
@@ -748,6 +846,10 @@ namespace ESP
     // that need a key/puzzle we cannot solve are 6x - still routable, just strongly discouraged.
     // Returns the door status for a portal, or -1 when there is no door object.
     // Breakability comes from the implementing class: only LG_WeakDoor / LG_SecurityDoor exist.
+    // Both door classes expose status the same way: <LastStatus>k__BackingField (Security 0x119,
+    // Weak 0xEE) and <DoorType>k__BackingField. The earlier names (m_lastStatus / m_currentStatus)
+    // do not exist, so weak doors always read as Closed and every one of them was penalised even when
+    // standing open - that is what made routes detour around open doors.
     static int DoorStatusOf(void* portal, bool& breakable)
     {
         breakable = true;
@@ -757,19 +859,27 @@ namespace ESP
         auto door = FieldPtrOf(portal, "m_door");
         if (door)
         {
-            auto klass = il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(door));
-            const char* className = klass ? il2cpp_class_get_name(klass) : nullptr;
-            if (className && std::strstr(className, "Security"))
-                breakable = false;
+            uint8_t doorType = 0;
+            if (FieldByteOf(door, "<DoorType>k__BackingField", doorType))
+                breakable = (doorType != 2);          // eLG_DoorType.Security == 2
+            else
+            {
+                auto klass = il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(door));
+                const char* className = klass ? il2cpp_class_get_name(klass) : nullptr;
+                if (className && std::strstr(className, "Security"))
+                    breakable = false;
+            }
 
             uint8_t value = 0;
+            if (FieldByteOf(door, "<LastStatus>k__BackingField", value))
+                return value;
             if (FieldByteOf(door, "m_lastStatus", value))
                 return value;
             if (FieldByteOf(door, "m_currentStatus", value))
                 return value;
             if (FieldBoolOf(door, "IsOpen"))
-                return 10;
-            return 1;
+                return 10;                            // Open
+            return -1;                                // unknown: charge nothing
         }
 
         auto gate = FieldPtrOf(portal, "m_gate");
@@ -778,10 +888,10 @@ namespace ESP
             uint8_t value = 0;
             if (FieldByteOf(gate, "doorStatus", value))
                 return value;
-            return 1;
+            return -1;
         }
 
-        return FieldBoolOf(portal, "m_hasGate") ? 1 : -1;
+        return -1;
     }
 
     static bool DoorStatusIsPassable(int status)
@@ -797,17 +907,19 @@ namespace ESP
         return status == 3 || status == 4 || status == 5 || status == 6 || status == 7;
     }
 
-    static float PortalCostMultiplier(void* portal)
+    // Additive instead of multiplicative: a closed door should cost a few metres of equivalent detour,
+    // not scale a whole 40 m edge into 60 m, which is what made routes swing wide.
+    static float PortalExtraCost(void* portal)
     {
         bool breakable = true;
         const int status = DoorStatusOf(portal, breakable);
         if (status < 0 || DoorStatusIsPassable(status))
-            return 1.0f;
-        if (status == 2 || status == 15)          // broken shut / bulkhead controller
-            return 6.0f;
-        if (DoorStatusNeedsKey(status))
-            return 3.0f;                          // may be opened from a teammate's key
-        return breakable ? 1.5f : 3.0f;
+            return 0.0f;
+        if (status == 2 || status == 15)              // broken shut / bulkhead controller
+            return 40.0f;
+        if (DoorStatusNeedsKey(status))               // may be opened from a teammate's key
+            return 15.0f;
+        return breakable ? 6.0f : 15.0f;              // shove it / unlock it
     }
 
     static bool FieldVector3Of(void* object, const char* fieldName, app::Vector3& out)
@@ -817,6 +929,86 @@ namespace ESP
             return false;
         const size_t offset = il2cpp_field_get_offset(field);
         out = *reinterpret_cast<app::Vector3*>(reinterpret_cast<uint8_t*>(object) + offset);
+        return true;
+    }
+
+    static bool GeneratorNeedsPower(app::LG_PowerGenerator_Core* generator)
+    {
+        if (!generator || !IsUnityObjectAlive(generator)) return false;
+        auto state = generator->fields.m_stateReplicator;
+        return state && static_cast<int>(state->fields.m_currentState.status) == 1;
+    }
+
+    // A security door that is waiting on power names the generator it needs. LG_SecurityDoor holds an
+    // iLG_Door_Locks component and LG_SecurityDoor_Locks.m_powerGeneratorNeeded points at the core.
+    static app::LG_PowerGenerator_Core* NeededGeneratorForPortal(void* portal)
+    {
+        if (!portal)
+            return nullptr;
+        auto door = FieldPtrOf(portal, "m_door");
+        if (!door)
+            return nullptr;
+
+        auto locks = FieldPtrOf(door, "m_locksComp");
+        if (!locks)
+            locks = FieldPtrOf(door, "m_locks");
+        if (!locks)
+            return nullptr;
+
+        auto generator = reinterpret_cast<app::LG_PowerGenerator_Core*>(FieldPtrOf(locks, "m_powerGeneratorNeeded"));
+        bool breakable = false;
+        if (!GeneratorNeedsPower(generator)
+            || DoorStatusIsPassable(DoorStatusOf(portal, breakable)))
+            return nullptr;
+        return generator;
+    }
+
+    // Same shape as the main route: player -> portal doorways -> node centres -> the object itself.
+    static bool BuildPrepPath(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* fromNode,
+                              const app::Vector3& targetPos, std::vector<app::Vector3>& outPoints, float& outLength,
+                              app::AIG_CourseNode* knownTarget, float* outCost)
+    {
+        outPoints.clear();
+        outLength = 0.0f;
+        if (!fromNode)
+            return false;
+
+        app::AIG_CourseNode* targetNode = knownTarget;
+        for (float sample : { 8.0f, 20.0f, 40.0f })
+        {
+            if (targetNode) break;
+            if (app::AIG_CourseNode_TryGetCourseNode(dimension, targetPos, sample, &targetNode, NULL) && targetNode)
+                break;
+            targetNode = nullptr;
+        }
+        if (!targetNode)
+            return false;
+
+        std::vector<app::AIG_CourseNode*> chain;
+        std::vector<void*> portals;
+        float cost = 0.0f;
+        if (!FindCoursePath(fromNode, targetNode, chain, cost, &portals, nullptr, true))
+            return false;
+
+        if (outCost) *outCost = cost;
+        outPoints.push_back(G::localPlayer ? G::localPlayer->fields._.m_position : targetPos);
+        for (size_t k = 1; k < chain.size(); k++)
+        {
+            if (portals.size() > k && portals[k])
+            {
+                app::Vector3 portalPos;
+                if (FieldBoolOf(portals[k], "m_hasPosition") && FieldVector3Of(portals[k], "m_position", portalPos))
+                    outPoints.push_back(portalPos);
+                else
+                    outPoints.push_back(app::AIG_CourseNode_get_Position(chain[k], NULL));
+            }
+            else
+                outPoints.push_back(app::AIG_CourseNode_get_Position(chain[k], NULL));
+        }
+        outPoints.push_back(targetPos);
+
+        for (size_t k = 1; k < outPoints.size(); k++)
+            outLength += Distance3(outPoints[k - 1], outPoints[k]);
         return true;
     }
 
@@ -1026,171 +1218,186 @@ namespace ESP
     float navPathLength = 0.0f;
     int navPathDoors = 0;
     int navPathLockedDoors = 0;
+    std::vector<app::Vector3> navPrepPathPoints;
+    std::string navPrepPathLabel;
+    float navPrepPathLength = 0.0f;
 
-    // Dijkstra is overkill here: the course graph is small and unweighted in hops, so a breadth first
-    // walk from the player node with the real segment lengths summed afterwards is both cheaper and
-    // simpler. Rebuilt only when the target changes or the player changes node.
+    // Rebuild the weighted route at a bounded rate; rendering uses the last published polyline.
     void UpdateNavPath()
     {
         if (!G::navAssistantEnabled || !G::localPlayer)
             return;
-
-        static ULONGLONG s_lastRun = 0;
-        static std::string s_lastLabel;
+        const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
+        const auto playerPos = G::localPlayer->fields._.m_position;
+        auto playerNode = PlayerCourseNode();
         const ULONGLONG now = GetTickCount64();
-        if (now - s_lastRun < 500)
-            return;
-        s_lastRun = now;
-
+        const ULONGLONG interval = static_cast<ULONGLONG>((std::max)(100, G::navUpdateIntervalMs));
+        static ULONGLONG stamp = 0;
+        static app::eDimensionIndex__Enum lastDimension = dimension;
+        static std::string mainLabel, prepLabel;
+        static uintptr_t mainIdentity = 0, prepIdentity = 0;
+        static std::vector<app::Vector3> mainPoints, prepPoints;
+        static app::LG_PowerGenerator_Core* needed = nullptr;
+        static void* owner = nullptr;
+        static int doors = 0, locked = 0;
+        const bool dimensionChanged = dimension != lastDimension || owner != G::localPlayer;
+        owner = G::localPlayer;
         std::vector<NavTarget> targets;
+        app::eDimensionIndex__Enum targetDimension;
         {
             std::lock_guard<std::mutex> lock(G::navMtx);
             targets = navTargets;
+            targetDimension = navTargetDimension;
         }
+        if (targetDimension != dimension) targets.clear();
+        auto same = [](const NavTarget& t, uintptr_t id, const std::string& label) {
+            return id ? t.identity == id : t.label == label;
+        };
+        const NavTarget* previous = nullptr;
+        for (const auto& t : targets)
+            if (same(t, mainIdentity, mainLabel) && !t.solved && !t.held && t.hasNode && t.mainObjective)
+                previous = &t;
+        const bool invalid = !mainLabel.empty() && !previous;
+        const bool powered = needed && !GeneratorNeedsPower(needed);
+        const bool rebuild = dimensionChanged || invalid || powered || now - stamp >= interval;
+        if (dimensionChanged || invalid)
+        {
+            needed = nullptr;
+            mainPoints.clear(); prepPoints.clear();
+            doors = locked = 0;
+            if (dimensionChanged) { mainLabel.clear(); prepLabel.clear(); }
+        }
+        if (rebuild && playerNode)
+        {
+            stamp = now;
+            lastDimension = dimension;
 
-        // Pick the closest unsolved objective that resolved to a node; fall back to the exit.
-        // Exit competes with a distance of 0 while the player is still in the elevator, so it always
-        // won "closest target". Pick objective items first and only fall back to the exit once nothing
-        // objective is left undone (which is also the real game flow).
-        const NavTarget* chosen = nullptr;
-        for (const auto& target : targets)
-        {
-            if (target.label == "Exit" || target.solved || !target.hasNode)
-                continue;
-            if (!chosen || target.nodeDistance < chosen->nodeDistance)
-                chosen = &target;
-        }
-        if (!chosen)
-        {
-            auto it = std::find_if(targets.begin(), targets.end(),
-                [](const NavTarget& t) { return t.label == "Exit"; });
-            if (it != targets.end())
-                chosen = &*it;
-        }
-
-        // One line per change: what the chooser saw, so "only Exit" explains itself.
-        {
-            static std::string s_lastCandidates;
-            std::string summary = "NavCandidates: n=" + std::to_string(targets.size());
-            int shown = 0;
-            for (const auto& target : targets)
+            const NavTarget* chosen = nullptr;
+            for (const auto& t : targets)
             {
-                if (shown++ >= 6)
-                    break;
-                summary += " [" + target.label + (target.solved ? " done" : " open") +
-                           (target.hasNode ? " d=" + std::to_string(target.nodeDistance) : " nonode") + "]";
+                if (t.label == "Exit" || t.solved || t.held || !t.hasNode || !t.mainObjective)
+                    continue;
+                if (!chosen || t.nodeDistance < chosen->nodeDistance)
+                    chosen = &t;
             }
-            if (summary != s_lastCandidates)
+            // Keep a valid destination unless the alternative wins by more than one graph hop.
+            if (previous && previous->label != "Exit" && chosen
+                && previous->nodeDistance <= chosen->nodeDistance + 1)
+                chosen = previous;
+            if (!chosen)
+                for (const auto& t : targets)
+                    if (t.label == "Exit" && t.hasNode) { chosen = &t; break; }
+            if (!chosen)
             {
-                s_lastCandidates = summary;
-                il2cppi_log_write(summary);
+                mainPoints.clear(); prepPoints.clear(); mainLabel.clear(); prepLabel.clear(); needed = nullptr;
+                doors = locked = 0;
             }
-        }
-
-        if (!chosen)
-        {
-            static ULONGLONG s_lastNoTargetLog = 0;
-            const ULONGLONG noTargetNow = GetTickCount64();
-            if (noTargetNow - s_lastNoTargetLog > 2000)
+            else
             {
-                s_lastNoTargetLog = noTargetNow;
-                il2cppi_log_write("NavPathDebug: no target chosen (candidates=" + std::to_string(targets.size()) + ")");
-            }
-            std::lock_guard<std::mutex> lock(G::navMtx);
-            navPathPoints.clear();
-            navPathLabel.clear();
-            navPathLength = 0.0f;
-            return;
-        }
-
-        const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
-        app::AIG_CourseNode* playerNode = PlayerCourseNode();
-
-        app::AIG_CourseNode* targetNode = nullptr;
-        for (float sample : { 8.0f, 20.0f, 40.0f })
-        {
-            if (app::AIG_CourseNode_TryGetCourseNode(dimension, chosen->position, sample, &targetNode, NULL) && targetNode)
-                break;
-            targetNode = nullptr;
-        }
-
-
-        std::vector<app::Vector3> points;
-        float length = 0.0f;
-        int pathNodes = 0;
-        float pathCost = 0.0f;
-        int doorsOnPath = 0;
-        int lockedOnPath = 0;
-
-        if (playerNode && targetNode)
-        {
-            std::vector<app::AIG_CourseNode*> chain;
-            std::vector<void*> portals;
-            int visited = 0;
-            if (FindCoursePath(playerNode, targetNode, chain, pathCost, &portals, &visited))
-            {
-                pathNodes = static_cast<int>(chain.size());
-
-                // Build the polyline through the portal that each hop actually uses: a portal sits at
-                // the doorway / chokepoint between two nodes, which is far closer to the real walk
-                // than the node centre. Node centres are then only used as a coarse anchor.
-                points.push_back(G::localPlayer->fields._.m_position);
-                for (size_t k = 0; k < chain.size(); k++)
+                const bool changed = !same(*chosen, mainIdentity, mainLabel);
+                if (changed || powered) { needed = nullptr; prepIdentity = 0; }
+                mainLabel = chosen->label; mainIdentity = chosen->identity;
+                auto targetNode = chosen->node;
+                std::vector<app::AIG_CourseNode*> chain;
+                std::vector<void*> portals;
+                float cost = 0;
+                const bool haveGraphPath = targetNode && FindCoursePath(playerNode, targetNode, chain, cost, &portals);
+                if (haveGraphPath)
                 {
-                    if (k > 0 && portals.size() > k && portals[k])
+                    std::vector<app::Vector3> next{playerPos};
+                    doors = locked = 0;
+                    for (size_t k = 1; k < chain.size(); ++k)
                     {
-                        app::Vector3 portalPos;
-                        if (FieldBoolOf(portals[k], "m_hasPosition") && FieldVector3Of(portals[k], "m_position", portalPos))
-                            points.push_back(portalPos);
+                        auto portal = portals[k];
+                        app::Vector3 point;
+                        if (!FieldBoolOf(portal, "m_hasPosition") || !FieldVector3Of(portal, "m_position", point))
+                            point = app::AIG_CourseNode_get_Position(chain[k], NULL);
+                        next.push_back(point);
+                        bool breakable = true;
+                        const int status = DoorStatusOf(portal, breakable);
+                        if (status >= 0) { ++doors; if (!DoorStatusIsPassable(status)) ++locked; }
+                        if (!needed) needed = NeededGeneratorForPortal(portal);
                     }
-                    points.push_back(app::AIG_CourseNode_get_Position(chain[k], NULL));
+                    next.push_back(chosen->position);
+                    // Preserve a consumed leading doorway when an otherwise identical route is rebuilt.
+                    if (mainPoints.size() >= 2 && next.size() > mainPoints.size()
+                        && Distance3(next.back(), mainPoints.back()) < 0.1f
+                        && Distance3(next[1], playerPos) < 2.0f)
+                        next.erase(next.begin() + 1);
+                    mainPoints = std::move(next);
                 }
-                points.push_back(chosen->position);
-
-                for (size_t k = 1; k < points.size(); k++)
-                    length += Distance3(points[k - 1], points[k]);
-
-                // Doors on the chosen route, so a locked one is visible before walking into it.
-                doorsOnPath = 0;
-                lockedOnPath = 0;
-                for (size_t k = 1; k < portals.size(); k++)
+                else
                 {
-                    bool breakable = true;
-                    const int status = DoorStatusOf(portals[k], breakable);
-                    if (status < 0)
-                        continue;
-                    doorsOnPath++;
-                    if (!DoorStatusIsPassable(status))
-                        lockedOnPath++;
+                    // No graph route: the player and the target sit in the same course node (chain length
+                    // 1), or the target has no node at all. Draw a direct line so the route stays
+                    // visible instead of vanishing - GTFO nodes are large, so this is common.
+                    mainPoints.assign({ playerPos, chosen->position });
                 }
+
+                if (GeneratorNeedsPower(needed))
+                {
+                    bool held = false;
+                    for (const auto& t : targets)
+                        if (t.isCell && t.held && !t.solved) held = true;
+                    std::vector<app::Vector3> bestPoints;
+                    float bestScore = FLT_MAX;
+                    const NavTarget* bestCell = nullptr;
+                    const NavTarget* oldCell = nullptr;
+                    std::vector<app::Vector3> oldPoints;
+                    float oldScore = FLT_MAX;
+                    if (!held)
+                    {
+                        for (const auto& t : targets)
+                        {
+                            if (!t.isCell || t.held || t.solved || !t.hasNode || !t.node)
+                                continue;
+                            float score = 0, length = 0;
+                            std::vector<app::Vector3> candidate;
+                            if (!BuildPrepPath(dimension, playerNode, t.position, candidate, length, t.node, &score))
+                                continue;
+                            score = t.node == playerNode ? Distance3(playerPos, t.position)
+                                : score + Distance3(playerPos, app::AIG_CourseNode_get_Position(playerNode, NULL))
+                                    + Distance3(t.position, app::AIG_CourseNode_get_Position(t.node, NULL));
+                            if (same(t, prepIdentity, prepLabel)) { oldCell = &t; oldScore = score; oldPoints = candidate; }
+                            if (score < bestScore) { bestCell = &t; bestScore = score; bestPoints = std::move(candidate); }
+                        }
+                        if (oldCell && oldScore <= bestScore * 1.1f + 2.0f)
+                        { bestCell = oldCell; bestPoints = std::move(oldPoints); }
+                    }
+                    if (held)
+                    {
+                        app::Vector3 pos;
+                        float length = 0;
+                        if (GetGeneratorCorePosition(needed, pos) && BuildPrepPath(dimension, playerNode, pos, bestPoints, length))
+                        { prepLabel = "Generator (door)"; prepIdentity = reinterpret_cast<uintptr_t>(needed); }
+                        else bestPoints.clear();
+                    }
+                    else if (bestCell) { prepLabel = bestCell->label; prepIdentity = bestCell->identity; }
+                    else { prepLabel.clear(); prepIdentity = 0; }
+                    if (prepPoints.size() >= 2 && bestPoints.size() > prepPoints.size()
+                        && Distance3(bestPoints.back(), prepPoints.back()) < 0.1f
+                        && Distance3(bestPoints[1], playerPos) < 2.0f)
+                        bestPoints.erase(bestPoints.begin() + 1);
+                    prepPoints = std::move(bestPoints);
+                }
+                else { needed = nullptr; prepPoints.clear(); prepLabel.clear(); prepIdentity = 0; }
             }
         }
-
-        // Unconditional, throttled stage log: shows exactly where a route stops being built.
-        {
-            static ULONGLONG s_lastStageLog = 0;
-            const ULONGLONG stageNow = GetTickCount64();
-            if (points.empty() || stageNow - s_lastStageLog > 2000)
-            {
-                s_lastStageLog = stageNow;
-                char buffer[320];
-                snprintf(buffer, sizeof(buffer),
-                    "NavPathDebug: chosen=%s playerNode=%d targetNode=%d nodes=%d graphCost=%.1f points=%zu len=%.1fm doors=%d locked=%d tgtPos=%.0f,%.0f,%.0f",
-                    chosen->label.c_str(), playerNode ? 1 : 0, targetNode ? 1 : 0,
-                    pathNodes, pathCost, points.size(), length,
-                    doorsOnPath, lockedOnPath,
-                    chosen->position.x, chosen->position.y, chosen->position.z);
-                il2cppi_log_write(buffer);
-            }
-        }
-        s_lastLabel = chosen->label;
-
+        auto advance = [&](std::vector<app::Vector3>& points) {
+            if (points.empty()) return 0.0f;
+            points.front() = playerPos;
+            // Consume only the leading doorway. Never toggle every waypoint on a distance threshold.
+            while (points.size() > 2 && Distance3(points[1], playerPos) < 1.0f)
+                points.erase(points.begin() + 1);
+            float length = 0;
+            for (size_t k = 1; k < points.size(); ++k) length += Distance3(points[k-1], points[k]);
+            return length;
+        };
+        const float length = advance(mainPoints), prepLength = advance(prepPoints);
         std::lock_guard<std::mutex> lock(G::navMtx);
-        navPathPoints = std::move(points);
-        navPathLabel = chosen->label;
-        navPathLength = length;
-        navPathDoors = doorsOnPath;
-        navPathLockedDoors = lockedOnPath;
+        navPathPoints = mainPoints; navPathLabel = mainLabel; navPathLength = length;
+        navPathDoors = doors; navPathLockedDoors = locked;
+        navPrepPathPoints = prepPoints; navPrepPathLabel = prepLabel; navPrepPathLength = prepLength;
     }
 
     static void CollectDataBlock(void* block, int layer, int chain, bool chained, std::vector<ObjectiveInfo>& out)
