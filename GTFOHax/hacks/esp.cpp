@@ -564,9 +564,12 @@ namespace ESP
                 const bool mainObjective = !isCell || powerCellIsMainObjective;
                 if (!registered && !isCell)
                     continue;
-                const bool held = app::CarryItemPickup_Core_get_PickedUpByPlayer(item.carryItem, NULL) != nullptr;
-                const bool solved = app::CarryItemPickup_Core_get_ObjectiveItemSolved(item.carryItem, NULL)
-                    || (isCell && app::CarryItemPickup_Core_get_IsLinkedToMachine(item.carryItem, NULL));
+                const bool held = app::CarryItemPickup_Core_get_PickedUpByPlayer(item.carryItem, NULL) != nullptr
+                    || static_cast<int>(item.state.status) == 1;
+                // A picked-up objective may already report solved; a linked CELL is consumed, a held one is not.
+                const bool solved = isCell
+                    ? app::CarryItemPickup_Core_get_IsLinkedToMachine(item.carryItem, NULL)
+                    : app::CarryItemPickup_Core_get_ObjectiveItemSolved(item.carryItem, NULL);
                 addTarget("Carry", itemKey + HolderOf(item.carryItem), item.carryItem->fields.m_serialNumber,
                     item.state.placement.position, solved, held, isCell, mainObjective,
                     reinterpret_cast<uintptr_t>(item.carryItem));
@@ -584,7 +587,7 @@ namespace ESP
                 for (int i = 0; i < count; i++)
                 {
                     auto generator = cluster->fields.m_generators->vector[i];
-                    if (!generator || (!powerCellObjective && requiredItems.count(generator) == 0))
+                    if (!generator || (!powerCellObjective && requiredItems.count(generator) == 0 && !generator->fields.m_isWardenObjective))
                         continue;
                     app::Vector3 position;
                     if (!GetGeneratorPosition(cluster, generator, i, position))
@@ -593,14 +596,14 @@ namespace ESP
                         generator->fields.m_serialNumber, position,
                         !GeneratorNeedsPower(generator), false, false,
                         powerCellIsMainObjective
-                            && static_cast<int>(app::LG_PowerGenerator_Core_get_OriginLayer(generator, NULL)) == 0,
+                            && (requiredItems.count(generator) != 0 || generator->fields.m_isWardenObjective),
                         reinterpret_cast<uintptr_t>(generator), true);
                 }
             }
             for (auto& coreRef : worldGenerators)
             {
                 auto core = coreRef.core;
-                if (!core || !coreRef.alive() || (!powerCellObjective && requiredItems.count(core) == 0))
+                if (!core || !coreRef.alive() || (!powerCellObjective && requiredItems.count(core) == 0 && !core->fields.m_isWardenObjective))
                     continue;
                 app::Vector3 position;
                 if (!GetGeneratorCorePosition(core, position))
@@ -609,7 +612,7 @@ namespace ESP
                     core->fields.m_serialNumber, position,
                     !GeneratorNeedsPower(core), false, false,
                     powerCellIsMainObjective
-                        && static_cast<int>(app::LG_PowerGenerator_Core_get_OriginLayer(core, NULL)) == 0,
+                        && (requiredItems.count(core) != 0 || core->fields.m_isWardenObjective),
                     reinterpret_cast<uintptr_t>(core), true);
             }
         }
@@ -681,6 +684,23 @@ namespace ESP
         auto field = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(G::localPlayer, "<CourseNode>k__BackingField"));
         if (!field)
             field = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(G::localPlayer, "_CourseNode_k__BackingField"));
+
+        // Diagnostic: which class is the local player, and how deep the backing field sits. field=0 in the
+        // log means the name lookup failed, not that the value was null.
+        int fieldDepth = -1;
+        const char* playerClassName = "?";
+        {
+            auto klass = il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(G::localPlayer));
+            playerClassName = klass ? il2cpp_class_get_name(klass) : "?";
+            for (int depth = 0; klass && depth < 12; depth++, klass = il2cpp_class_get_parent(klass))
+            {
+                if (il2cpp_class_get_field_from_name(klass, "<CourseNode>k__BackingField"))
+                {
+                    fieldDepth = depth;
+                    break;
+                }
+            }
+        }
         app::AIG_CourseNode* sampled = nullptr;
         if (!field)
         {
@@ -698,7 +718,7 @@ namespace ESP
         {
             s_logged++;
             char line[256];
-            snprintf(line, sizeof(line), "NavNode: sampled=%d field=%d chosen=%s", sampled ? 1 : 0, field ? 1 : 0,
+            snprintf(line, sizeof(line), "NavNode: cls=%s depth=%d sampled=%d field=%d chosen=%s", playerClassName, fieldDepth, sampled ? 1 : 0, field ? 1 : 0,
                 chosen == field ? "field" : (chosen == sampled ? "sampled" : "none"));
             il2cppi_log_write(line);
         }

@@ -40,14 +40,14 @@ static const std::wstring& LogFilePath()
         return cached;
     resolved = true;
 
-    // 1) next to the injected module - this is the game folder in every normal injection
-    wchar_t modulePath[MAX_PATH]{};
-    HMODULE self = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(&LogFilePath), &self) && self &&
-        GetModuleFileNameW(self, modulePath, MAX_PATH))
+    // Upstream opens the relative name "GTFOHax.log", which lands in the game folder because that is the
+    // working directory when the game starts normally. Resolve the same place explicitly - the main module
+    // is always the game executable - then fall back to the working directory, then %LOCALAPPDATA%.
+    // Deliberately no %TEMP%: the log belongs next to the game.
+    wchar_t exePath[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH))
     {
-        std::wstring path(modulePath);
+        std::wstring path(exePath);
         const size_t slash = path.find_last_of(L"\\/");
         if (slash != std::wstring::npos)
         {
@@ -61,7 +61,12 @@ static const std::wstring& LogFilePath()
         }
     }
 
-    // 2) %LOCALAPPDATA%\GTFOHax
+    if (LogFilePathWritable(L"GTFOHax.log"))
+    {
+        cached = L"GTFOHax.log";
+        return cached;
+    }
+
     wchar_t buffer[MAX_PATH]{};
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, MAX_PATH))
     {
@@ -75,18 +80,7 @@ static const std::wstring& LogFilePath()
         }
     }
 
-    // 3) %TEMP%
-    if (GetEnvironmentVariableW(L"TEMP", buffer, MAX_PATH))
-    {
-        std::wstring path = std::wstring(buffer) + L"\\GTFOHax.log";
-        if (LogFilePathWritable(path))
-        {
-            cached = path;
-            return cached;
-        }
-    }
-
-    cached.clear();     // nowhere writable: log writes become no-ops instead of dialogs
+    cached.clear();
     return cached;
 }
 

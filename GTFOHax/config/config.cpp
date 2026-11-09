@@ -11,15 +11,23 @@
 
 using json = nlohmann::json;
 
+// A key missing from an older config is not an error: keep the in-memory default and carry on.
+// Only report keys that exist but fail to convert.
 #define JSON_GET(k, v) \
-    try \
+    do \
     { \
-        j.at(k).get_to(v); \
-    } \
-    catch (nlohmann::detail::out_of_range& e) \
-    { \
-        il2cppi_log_write(e.what()); \
-    } \
+        const auto it = j.find(k); \
+        if (it == j.end()) \
+            break; \
+        try \
+        { \
+            it->get_to(v); \
+        } \
+        catch (std::exception& e) \
+        { \
+            il2cppi_log_write(std::string("config: ") + k + ": " + e.what()); \
+        } \
+    } while (false)
 
 void to_json(nlohmann::json& j, KeyBind value)
 {
