@@ -1313,7 +1313,8 @@ namespace ESP
             if ((method = reinterpret_cast<const MethodInfo*>(il2cpp_class_get_method_from_name(klass,name,0)))) break;
         if (!method) return nullptr;
         Il2CppException* exception = nullptr;
-        return il2cpp_runtime_invoke(method,object,nullptr,&exception);
+        auto value = il2cpp_runtime_invoke(method,object,nullptr,&exception);
+        return exception ? nullptr : value;
     }
     static bool FineBool(void* object, const char* name)
     {
@@ -1337,6 +1338,7 @@ namespace ESP
         const int count = ListSizeOf(clusters);
         auto& f=fineRuntime;
         const auto dimension=G::localPlayer->fields._.m_dimensionIndex;
+        if (!PlayerCourseNode()) return;
         if (f.player!=G::localPlayer || f.dimension!=dimension || f.clusters!=clusters || f.clusterCount!=count)
         {
             f={};f.player=G::localPlayer;f.dimension=dimension;f.clusters=clusters;f.clusterCount=count;

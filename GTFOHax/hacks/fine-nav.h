@@ -71,6 +71,6 @@ inline Result Search(const std::vector<Vertex>& graph, uint32_t start, uint32_t 
     return out;
 }
 inline bool Equivalent(const Result& a,const Result& b) {
-    return a.found==b.found && (!a.found || std::fabs(a.cost-b.cost)<=0.001f*std::max(1.0f,b.cost));
+    return a.found==b.found && (!a.found || std::fabs(a.cost-b.cost)<=0.001f*(std::max)(1.0f,b.cost));
 }
 }
