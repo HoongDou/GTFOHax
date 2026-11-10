@@ -1955,7 +1955,8 @@ namespace ESP
             return door;
         };
         if (active && (!IsUnityObjectAlive(active) || !connectedDoor(active))) active = nullptr;
-        // Re-evaluate actual next actions, not proximity to the DC or a permanently sticky controller.
+        // Keep the chosen branch controller through key consumption, scan and door entry.
+        if (!active)
         {
             std::lock_guard<std::mutex> lock(G::worldBulkheadMtx);
             app::LG_BulkheadDoorController_Core* best=nullptr;
@@ -1971,8 +1972,12 @@ namespace ESP
                 // A DC may be beyond a locked Bulkhead while its key is already reachable.
                 // Resolve the next action before testing its dimension and path.
                 dc.update();auto position=dc.position;
+                auto linkedDoor=connectedDoor(dc.bulkheadDC);
+                uint8_t linkedStatus=0;
+                const bool alreadyOpen=FieldByteOf(linkedDoor,"<LastStatus>k__BackingField",linkedStatus)
+                    && (linkedStatus==9||linkedStatus==10||linkedStatus==11||linkedStatus==16);
                 auto state=static_cast<int>(dc.bulkheadDC->fields.m_stateReplicator->fields.m_currentState.status);
-                if(state==2) {
+                if(state==2 && !alreadyOpen) {
                     auto interaction=dc.bulkheadDC->fields.m_intUseKeyItem;if(!interaction)continue;
                     auto keyId=static_cast<uint32_t>(FieldIntOf(interaction,"m_keyItemDatablockId"));
                     std::string name;
@@ -1991,10 +1996,10 @@ namespace ESP
                     } else position=dc.position;
                 }
                 if(!node || FieldPtrOf(node,"m_dimension")!=FieldPtrOf(from,"m_dimension")){++nodeMissing;continue;}
-                std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=0;
+                std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=alreadyOpen?-1:0;
                 if(!FindCoursePath(from,node,chain,cost,nullptr,nullptr,false,nullptr,true)){++noRoute;continue;}
                 std::vector<app::Vector3> walk{playerPos};
-                if(category==0 && AppendWalkPath(playerPos,position,walk)) cost=WalkPolylineLength(walk);
+                if(category<=0 && AppendWalkPath(playerPos,position,walk)) cost=WalkPolylineLength(walk);
                 else cost+=Distance3(position,app::AIG_CourseNode_get_Position(node,NULL));
                 if(category<bestClass||(category==bestClass&&cost<bestCost))
                 {best=dc.bulkheadDC;bestClass=category;bestCost=cost;}
@@ -2041,6 +2046,10 @@ namespace ESP
         if (open)
         {
             static app::LG_SecurityDoor* visitedDoor=nullptr;
+            auto zone=reinterpret_cast<app::LG_Zone*>(FieldPtrOf(from,"m_zone"));
+            auto playerLayer=zone?zone->fields.m_layer:nullptr;
+            const bool insideBranch=playerLayer && static_cast<int>(playerLayer->fields.m_type)==layer;
+            if(insideBranch)visitedDoor=door;
             if(visitedDoor!=door && door->fields.m_bioScanAlign) {
                 const auto doorPos=app::Transform_get_position(door->fields.m_bioScanAlign,NULL);
                 if(Distance3(playerPos,doorPos)>3.0f)
@@ -2346,7 +2355,7 @@ namespace ESP
                 prepPoints=std::move(prep);prepLabel="Branch PREP: "+name;
             }
             static std::string lastBranchState;
-            const auto state=branchLabel+" points="+std::to_string(branchPoints.size());
+            const auto state=branchLabel+" dc="+std::to_string(reinterpret_cast<uintptr_t>(optionalDC))+" layer="+std::to_string(navBranchLayer);
             if(state!=lastBranchState){lastBranchState=state;il2cppi_log_write("BranchNav: "+state);}
         }
         if (!playerNode && now - validPathStamp > 750)
