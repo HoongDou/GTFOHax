@@ -1848,6 +1848,9 @@ namespace ESP
     float navPathLength = 0.0f;
     int navPathDoors = 0;
     int navPathLockedDoors = 0;
+    std::vector<app::Vector3> bulkheadPathPoints;
+    std::string bulkheadPathLabel;
+    float bulkheadPathLength = 0.0f;
     std::vector<app::Vector3> navPrepPathPoints;
     std::string navPrepPathLabel;
     float navPrepPathLength = 0.0f;
@@ -2158,11 +2161,20 @@ namespace ESP
         if (playerNode && now - optionalPoll >= interval)
         {
             optionalPoll = now;
-            std::vector<app::Vector3> optionalPoints; std::string optionalLabel;
+            std::vector<app::Vector3> bulkheadPoints; std::string bulkheadLabel;
             prepHasCoarseSegments = false;
-            ResolveNearbyBulkhead(dimension, playerNode, optionalDC, optionalPoints, optionalLabel);
-            if (prepHasCoarseSegments && !optionalPoints.empty()) optionalLabel += " [course segments: local path unverified]";
-            prepPoints = std::move(optionalPoints); prepLabel = optionalLabel;
+            ResolveNearbyBulkhead(dimension, playerNode, optionalDC, bulkheadPoints, bulkheadLabel);
+            if (prepHasCoarseSegments && !bulkheadPoints.empty()) bulkheadLabel += " [course segments: local path unverified]";
+            
+            // 计算 bulkhead 路径长度
+            float bulkheadLength = 0.0f;
+            for (size_t i = 1; i < bulkheadPoints.size(); i++)
+                bulkheadLength += Distance3(bulkheadPoints[i - 1], bulkheadPoints[i]);
+            
+            // 写入独立的 bulkhead 路径变量
+            bulkheadPathPoints = std::move(bulkheadPoints);
+            bulkheadPathLabel = "[Optional] " + bulkheadLabel;
+            bulkheadPathLength = bulkheadLength;
         }
         if (!playerNode && now - validPathStamp > 750)
         {

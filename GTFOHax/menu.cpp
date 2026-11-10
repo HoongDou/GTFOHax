@@ -1,5 +1,6 @@
 #include "menu.h"
 #include "globals.h"
+
 #include "hacks/esp.h"
 #include "hacks/player.h"
 #include "hacks/enemy.h"
@@ -1668,6 +1669,43 @@ void RenderNavPath()
                 true, false);
             ImGui::PopFont();
         }
+
+    // Tertiary route: optional bulkhead sideline path (purple)
+    std::vector<app::Vector3> bulkheadPoints;
+    std::string bulkheadLabel;
+    float bulkheadLength = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(G::navMtx);
+        bulkheadPoints = ESP::bulkheadPathPoints;
+        bulkheadLabel = ESP::bulkheadPathLabel;
+        bulkheadLength = ESP::bulkheadPathLength;
+    }
+
+    if (!bulkheadLabel.empty() && bulkheadPoints.size() >= 2)
+    {
+        if (G::localPlayer)
+            bulkheadPoints.front() = G::localPlayer->fields._.m_position;
+
+        const ImU32 bulkheadColor = IM_COL32(180, 100, 255, 220); // Purple color
+        for (size_t i = 1; i < bulkheadPoints.size(); i++)
+        {
+            ImVec2 a, b;
+            if (!ProjectNavSegment(bulkheadPoints[i - 1], bulkheadPoints[i], a, b))
+                continue;
+            draw->AddLine(a, b, bulkheadColor, 2.0f);
+            draw->AddCircleFilled(a, 2.0f, bulkheadColor);
+        }
+
+        ImVec2 bulkheadEnd;
+        if (Math::WorldToScreen(bulkheadPoints.back(), bulkheadEnd))
+        {
+            draw->AddCircle(bulkheadEnd, 7.0f, bulkheadColor, 12, 2.0f);
+            ImGui::PushFont(G::espFont);
+            RenderESPText(ImVec2(bulkheadEnd.x, bulkheadEnd.y + 12.0f), bulkheadColor, IM_COL32(0, 0, 0, 255),
+                bulkheadLabel + "  " + std::to_string(static_cast<int>(bulkheadLength)) + "m", true, false);
+            ImGui::PopFont();
+        }
+    }
     }
 }
 

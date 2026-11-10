@@ -520,6 +520,9 @@ namespace ESP
     extern std::vector<app::Vector3> navPrepPathPoints;
     extern std::string navPrepPathLabel;
     extern float navPrepPathLength;
+    extern std::vector<app::Vector3> bulkheadPathPoints;
+    extern std::string bulkheadPathLabel;
+    extern float bulkheadPathLength;
 
     // Rebuilds navPathPoints. Game thread only; throttled internally.
     void UpdateNavPath();
