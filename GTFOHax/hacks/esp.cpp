@@ -1597,7 +1597,6 @@ namespace ESP
                 refined.resize(before);
                 complete = false;
                 if (!preserveCourseRoute) return false;
-                refined.push_back(RouteGap());
                 refined.push_back(points[i]);
                 continue;
             }
@@ -1606,7 +1605,6 @@ namespace ESP
                 refined.push_back(points[i]);
             else if (Distance3(refined.back(), points[i]) > 0.05f)
             {
-                refined.push_back(RouteGap());
                 refined.push_back(points[i]);
             }
 
@@ -1886,6 +1884,7 @@ namespace ESP
         app::LG_BulkheadDoorController_Core*& active, const std::vector<NavTarget>& targets,
         std::vector<app::Vector3>& points, std::string& label, PrepRequirement& branchRequirement)
     {
+        const auto playerPos = G::localPlayer->fields._.m_position;
         const int layer = navBranchLayer;
         if (layer < 1 || layer > 2) return false;
         auto connectedDoor = [&](app::LG_BulkheadDoorController_Core* dc) {
