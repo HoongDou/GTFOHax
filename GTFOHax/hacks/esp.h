@@ -524,6 +524,7 @@ namespace ESP
     extern std::vector<app::Vector3> navPrepPathPoints;
     extern std::string navPrepPathLabel;
     extern float navPrepPathLength;
+    extern int navBranchLayer;
     extern std::vector<app::Vector3> bulkheadPathPoints;
     extern std::string bulkheadPathLabel;
     extern float bulkheadPathLength;

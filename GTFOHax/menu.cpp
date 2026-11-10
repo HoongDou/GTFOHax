@@ -813,6 +813,7 @@ void RenderTabMisc()
         ImGui::TextUnformatted(ESP::fineNavigationStatus.c_str());
     }
     ImGui::Combo("Navigation objective layer", &ESP::navSelectedLayer, "Main\0Secondary\0Overload\0");
+    ImGui::Combo("Purple branch layer", &ESP::navBranchLayer, "Off\0Secondary\0Overload\0");
     std::vector<ESP::NavTarget> objectiveChoices;
     uintptr_t selectedTarget = 0;
     {

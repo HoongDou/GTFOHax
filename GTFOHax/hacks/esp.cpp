@@ -1852,6 +1852,7 @@ namespace ESP
     std::vector<app::Vector3> bulkheadPathPoints;
     std::string bulkheadPathLabel;
     float bulkheadPathLength = 0.0f;
+    int navBranchLayer = 1;
     std::vector<app::Vector3> navPrepPathPoints;
     std::string navPrepPathLabel;
     float navPrepPathLength = 0.0f;
@@ -1859,63 +1860,97 @@ namespace ESP
     // Rebuild the weighted route at a bounded rate; rendering uses the last published polyline.
     // Opportunistic DC tasks never preempt a prerequisite of the selected OBJ.
     static bool ResolveNearbyBulkhead(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* from,
-        app::LG_BulkheadDoorController_Core*& active, std::vector<app::Vector3>& points, std::string& label)
+        app::LG_BulkheadDoorController_Core*& active, const std::vector<NavTarget>& targets,
+        std::vector<app::Vector3>& points, std::string& label, PrepRequirement& branchRequirement)
     {
-        const auto playerPos = G::localPlayer->fields._.m_position;
-        if (active && !IsUnityObjectAlive(active)) active = nullptr;
+        const int layer = navBranchLayer;
+        if (layer < 1 || layer > 2) return false;
+        auto connectedDoor = [&](app::LG_BulkheadDoorController_Core* dc) {
+            app::LG_SecurityDoor* door = nullptr;
+            ForEachDictEntry(dc->fields.m_connectedBulkheadDoors, [&](uint8_t* entry) {
+                if (entry[8] == layer) door = *reinterpret_cast<app::LG_SecurityDoor**>(entry + 16);
+            });
+            return door;
+        };
+        if (active && (!IsUnityObjectAlive(active) || !connectedDoor(active))) active = nullptr;
         if (!active)
         {
             std::lock_guard<std::mutex> lock(G::worldBulkheadMtx);
-            float nearest = 12.0f;
+            int bestClass = 3; float bestCost = FLT_MAX;
             for (auto& dc : worldBulkheadDCs)
             {
-                if (!dc.alive() || app::LG_BulkheadDoorController_Core_get_SpawnNode(dc.bulkheadDC, NULL) != from) continue;
-                dc.update();
-                const float distance = Distance3(playerPos, dc.position);
-                if (distance < nearest) { active = dc.bulkheadDC; nearest = distance; }
+                if (!dc.alive() || !connectedDoor(dc.bulkheadDC)) continue;
+                auto node = app::LG_BulkheadDoorController_Core_get_SpawnNode(dc.bulkheadDC,NULL);
+                if (!node || FieldPtrOf(node,"m_dimension") != FieldPtrOf(from,"m_dimension")) continue;
+                std::vector<app::AIG_CourseNode*> chain; float cost=0; int category=0;
+                if (!FindCoursePath(from,node,chain,cost,nullptr,nullptr,true))
+                { category=1; if(!FindCoursePath(from,node,chain,cost)) continue; }
+                if (category<bestClass || (category==bestClass && cost<bestCost))
+                {active=dc.bulkheadDC;bestClass=category;bestCost=cost;}
             }
         }
-        if (!active || !active->fields.m_stateReplicator) return false;
-        const int status = static_cast<int>(active->fields.m_stateReplicator->fields.m_currentState.status);
-        if (status == 3) { active = nullptr; return false; }
-        app::Vector3 pos{};
-        if (status == 2)
-        {
-            auto interaction = active->fields.m_intUseKeyItem;
-            if (!interaction) return false;
-            const uint32_t id = static_cast<uint32_t>(FieldIntOf(interaction, "m_keyItemDatablockId"));
-            const auto key = FindWorldKeyById(id, pos, label);
-            if (key == KeyLocation::NotObserved) { label = "Optional DC: waiting for key data"; return false; }
-            if (key == KeyLocation::OnGround)
-            {
-                label = "Optional DC: " + label;
-                float length = 0;
-                return BuildPrepPath(dimension, from, pos, points, length);
+        auto routeTo = [&](const app::Vector3& position, app::AIG_CourseNode* node, const std::string& name) {
+            if (!node)
+                for (float sample:{2.0f,4.0f,8.0f})
+                    if(app::AIG_CourseNode_TryGetCourseNode(dimension,position,sample,&node,NULL)&&node)break;
+            if(!node) {label="Branch: waiting for target node";return false;}
+            std::vector<app::AIG_CourseNode*> chain;std::vector<void*> portals;float cost=0;
+            if(!FindCoursePath(from,node,chain,cost,&portals)) {label="Branch: no planned route";return false;}
+            std::vector<app::Vector3> next{G::localPlayer->fields._.m_position};
+            for(size_t i=1;i<chain.size();++i) {
+                app::Vector3 point;
+                if(!FieldBoolOf(portals[i],"m_hasPosition")||!FieldVector3Of(portals[i],"m_position",point))
+                    point=app::AIG_CourseNode_get_Position(chain[i],NULL);
+                next.push_back(point);
+                if(!branchRequirement.portal && HasPrepAction(ClassifyPortal(portals[i]))) {
+                    branchRequirement=ReadPrepRequirement(portals[i],app::AIG_CourseNode_get_Position(chain[i-1],NULL));
+                    branchRequirement.approachNode=chain[i-1];
+                }
             }
-            auto terminal = reinterpret_cast<app::LG_GenericTerminalItem*>(active->fields.m_terminalItem);
-            if (!terminal || !IsUnityObjectAlive(terminal)) return false;
-            pos = app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminal, NULL);
-            label = "Optional Bulkhead DC (insert key)";
-        }
-        else
+            next.push_back(position);
+            const bool complete=RefineWalkPolyline(next,true);
+            points=std::move(next);label=name+(complete?"":" [course segments: local path unverified]");
+            return points.size()>=2;
+        };
+        if (!active) {label="Branch: no controller connected to L"+std::to_string(layer);return false;}
+        auto door=connectedDoor(active);
+        if(!door||!IsUnityObjectAlive(door)) return false;
+        uint8_t doorStatus=0;
+        const bool open=FieldByteOf(door,"<LastStatus>k__BackingField",doorStatus)
+            && (doorStatus==9||doorStatus==10||doorStatus==11||doorStatus==16);
+        if (open)
         {
-            app::LG_SecurityDoor* door = nullptr;
-            ForEachDictEntry(active->fields.m_connectedBulkheadDoors, [&](uint8_t* entry) {
-                if (entry[8] == navSelectedLayer) door = *reinterpret_cast<app::LG_SecurityDoor**>(entry + 16);
-            });
-            if (!door || !IsUnityObjectAlive(door)) return false;
-            uint8_t doorStatus = 0;
-            if (FieldByteOf(door, "<LastStatus>k__BackingField", doorStatus)
-                && (doorStatus == 9 || doorStatus == 10 || doorStatus == 11 || doorStatus == 16))
-            { active = nullptr; return false; }
-            auto scan = navSelectedLayer == 0 ? active->fields.m_mainLayerScanHolder
-                : navSelectedLayer == 1 ? active->fields.m_secondaryLayerScanHolder : active->fields.m_thirdLayerScanHolder;
-            if (!scan || !IsUnityObjectAlive(scan)) return false;
-            pos = app::Transform_get_position(scan, NULL);
-            label = "Optional Bulkhead scan L" + std::to_string(navSelectedLayer);
+            const NavTarget* best=nullptr;float bestCost=FLT_MAX;int bestClass=3;
+            for(const auto& t:targets) {
+                if(t.layer!=layer||t.solved||t.held||!t.node||(!t.mainObjective&&!t.generatorTarget))continue;
+                if(t.chain!=app::WardenObjectiveManager_GetCurrentChainIndex(static_cast<app::LG_LayerType__Enum>(layer),NULL))continue;
+                std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=0;
+                if(!FindCoursePath(from,t.node,chain,cost,nullptr,nullptr,true))
+                {category=1;if(!FindCoursePath(from,t.node,chain,cost))continue;}
+                cost+=Distance3(t.position,app::AIG_CourseNode_get_Position(t.node,NULL));
+                if(category<bestClass||(category==bestClass&&cost<bestCost)){best=&t;bestCost=cost;bestClass=category;}
+            }
+            if(!best){label="Branch L"+std::to_string(layer)+": waiting for active objective objects";return false;}
+            return routeTo(best->position,best->node,"Branch L"+std::to_string(layer)+" #"+std::to_string(best->chain)+" "+best->label);
         }
-        float length = 0;
-        return BuildPrepPath(dimension, from, pos, points, length);
+        auto replicator=active->fields.m_stateReplicator;
+        if(!replicator)return false;
+        const int status=static_cast<int>(replicator->fields.m_currentState.status);
+        if(status==2) {
+            auto interaction=active->fields.m_intUseKeyItem;if(!interaction)return false;
+            const auto id=static_cast<uint32_t>(FieldIntOf(interaction,"m_keyItemDatablockId"));
+            app::Vector3 position{};std::string name;
+            const auto key=FindWorldKeyById(id,position,name);
+            if(key==KeyLocation::NotObserved){label="Branch: waiting for bulkhead key data";return false;}
+            if(key==KeyLocation::OnGround)return routeTo(position,nullptr,"Branch: "+name);
+            auto terminal=reinterpret_cast<app::LG_GenericTerminalItem*>(active->fields.m_terminalItem);
+            if(!terminal||!IsUnityObjectAlive(terminal))return false;
+            position=app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminal,NULL);
+            return routeTo(position,app::LG_BulkheadDoorController_Core_get_SpawnNode(active,NULL),"Branch: Bulkhead DC (key carried)");
+        }
+        auto scan=layer==1?active->fields.m_secondaryLayerScanHolder:active->fields.m_thirdLayerScanHolder;
+        if(!scan||!IsUnityObjectAlive(scan))return false;
+        return routeTo(app::Transform_get_position(scan,NULL),nullptr,"Branch: Bulkhead scan L"+std::to_string(layer));
     }
 
     void UpdateNavPath()
@@ -1956,6 +1991,10 @@ namespace ESP
         static ULONGLONG prepAttempt = 0;
         static app::LG_BulkheadDoorController_Core* optionalDC = nullptr;
         static ULONGLONG optionalPoll = 0;
+        static int previousBranchLayer = -1;
+        static std::vector<app::Vector3> branchPoints;
+        static std::string branchLabel;
+        static PrepRequirement branchRequirement;
         const bool dimensionChanged = dimension != lastDimension || owner != G::localPlayer
             || selectedLayer != navSelectedLayer;
         selectedLayer = navSelectedLayer;
@@ -1996,7 +2035,7 @@ namespace ESP
             mainPoints.clear(); prepPoints.clear();
             alarmInfo.clear();
             doors = locked = 0;
-            if (dimensionChanged) { mainLabel.clear(); prepLabel.clear(); optionalDC = nullptr; }
+            if (dimensionChanged) { mainLabel.clear(); prepLabel.clear(); optionalDC = nullptr; branchPoints.clear(); branchLabel.clear(); branchRequirement={}; }
         }
         if (rebuild && playerNode)
         {
@@ -2159,27 +2198,27 @@ namespace ESP
             }
             else if (!requirement.portal && !optionalDC) { prepPoints.clear(); prepLabel.clear(); }
         }
-        if (playerNode && now - optionalPoll >= interval)
+        if (previousBranchLayer != navBranchLayer)
+        {previousBranchLayer=navBranchLayer;optionalDC=nullptr;optionalPoll=0;branchPoints.clear();branchRequirement={};}
+        if (playerNode && now - optionalPoll >= (std::max)(interval,static_cast<ULONGLONG>(500)))
         {
-            optionalPoll = now;
-            std::vector<app::Vector3> bulkheadPoints; std::string bulkheadLabel;
-            prepHasCoarseSegments = false;
-            ResolveNearbyBulkhead(dimension, playerNode, optionalDC, bulkheadPoints, bulkheadLabel);
-            if (prepHasCoarseSegments && !bulkheadPoints.empty()) bulkheadLabel += " [course segments: local path unverified]";
-            
-            // 计算 bulkhead 路径长度
-            float bulkheadLength = 0.0f;
-            for (size_t i = 1; i < bulkheadPoints.size(); i++)
-                bulkheadLength += Distance3(bulkheadPoints[i - 1], bulkheadPoints[i]);
-            
-            // 写入独立的 bulkhead 路径变量
-            bulkheadPathPoints = std::move(bulkheadPoints);
-            bulkheadPathLabel = "[Optional] " + bulkheadLabel;
-            bulkheadPathLength = bulkheadLength;
+            optionalPoll=now;
+            std::vector<app::Vector3> next;std::string label;PrepRequirement nextRequirement;
+            ResolveNearbyBulkhead(dimension,playerNode,optionalDC,targets,next,label,nextRequirement);
+            branchPoints=std::move(next);branchLabel=label;branchRequirement=nextRequirement;
+            if (!requirement.portal && branchRequirement.portal) {
+                std::unordered_set<void*> visiting;std::vector<app::Vector3> prep;std::string name;
+                prepHasCoarseSegments=false;
+                ResolvePrep(dimension,playerNode,branchRequirement,targets,prep,name,visiting);
+                prepPoints=std::move(prep);prepLabel="Branch PREP: "+name;
+            }
+            static std::string lastBranchState;
+            const auto state=branchLabel+" points="+std::to_string(branchPoints.size());
+            if(state!=lastBranchState){lastBranchState=state;il2cppi_log_write("BranchNav: "+state);}
         }
         if (!playerNode && now - validPathStamp > 750)
         {
-            mainPoints.clear(); prepPoints.clear();
+            mainPoints.clear(); prepPoints.clear(); branchPoints.clear();
         }
         auto advance = [&](std::vector<app::Vector3>& points) {
             if (points.empty()) return 0.0f;
@@ -2201,10 +2240,12 @@ namespace ESP
         }
 
         const float length = advance(mainPoints), prepLength = advance(prepPoints);
+        const float branchLength=advance(branchPoints);
         std::lock_guard<std::mutex> lock(G::navMtx);
         navPathPoints = mainPoints; navPathLabel = mainLabel + (coarseSegments ? " [course segments: local path unverified]" : "") + (alarmInfo.empty() ? "" : " [" + alarmInfo + "]"); navPathLength = length;
         navPathDoors = doors; navPathLockedDoors = locked;
         navPrepPathPoints = prepPoints; navPrepPathLabel = prepLabel; navPrepPathLength = prepLength;
+        bulkheadPathPoints=branchPoints;bulkheadPathLabel=branchLabel;bulkheadPathLength=branchLength;
     }
 
     static void CollectDataBlock(void* block, int layer, int chain, bool chained, std::vector<ObjectiveInfo>& out)
