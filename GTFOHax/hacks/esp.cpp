@@ -1454,17 +1454,27 @@ namespace ESP
         return points.size()>=2;
     }
 
-    static void RefineWalkPolyline(std::vector<app::Vector3>& points)
+    // Refinement is optional geometry, not authority to discard the global course route.
+    static bool RefineWalkPolyline(std::vector<app::Vector3>& points, bool preserveCourseRoute = false)
     {
-        if (points.size() < 2) return;
+        if (points.size() < 2) return false;
+        bool complete = true;
         std::vector<app::Vector3> refined{points.front()};
         for (size_t i = 1; i < points.size(); ++i)
         {
+            const size_t before = refined.size();
             if (!AppendWalkPath(refined.back(), points[i], refined))
-                break; // Keep only proven walkable prefix, never invent a line across a wall.
+            {
+                refined.resize(before);
+                complete = false;
+                if (!preserveCourseRoute) return false;
+            }
+            // NavMesh endpoints may be projected onto the floor. Keep the exact graph anchor/OBJ.
+            if (Distance3(refined.back(), points[i]) > 0.05f)
+                refined.push_back(points[i]);
         }
-        if (refined.size() < 2) refined.clear();
         points = std::move(refined);
+        return complete;
     }
 
     // Same shape as the main route: player -> portal doorways -> node centres -> the object itself.
@@ -1510,7 +1520,7 @@ namespace ESP
                 outPoints.push_back(app::AIG_CourseNode_get_Position(chain[k], NULL));
         }
         outPoints.push_back(targetPos);
-        RefineWalkPolyline(outPoints);
+        if (!RefineWalkPolyline(outPoints)) return false;
         if (outPoints.size() < 2 || Distance3(outPoints.back(), targetPos) > 2.0f) return false;
 
         for (size_t k = 1; k < outPoints.size(); k++)
@@ -1815,6 +1825,7 @@ namespace ESP
         static void* owner = nullptr;
         static int doors = 0, locked = 0;
         static std::string alarmInfo;
+        static bool coarseSegments = false;
         // Door on the current route that still needs something before it opens.
         static PrepRequirement requirement;
         static ULONGLONG prepPoll = 0;
@@ -1957,8 +1968,9 @@ namespace ESP
                         }
                     }
                     next.push_back(chosen->position);
+                    coarseSegments = false;
                     if (!fineNavigationEnabled || !FindFineRoute(playerNode,targetNode,playerPos,chosen->position,next))
-                        RefineWalkPolyline(next);
+                        coarseSegments = !RefineWalkPolyline(next, true);
                     // Preserve a consumed leading doorway when an otherwise identical route is rebuilt.
                     if (mainPoints.size() >= 2 && next.size() > mainPoints.size()
                         && Distance3(next.back(), mainPoints.back()) < 0.1f
@@ -2032,7 +2044,7 @@ namespace ESP
 
         const float length = advance(mainPoints), prepLength = advance(prepPoints);
         std::lock_guard<std::mutex> lock(G::navMtx);
-        navPathPoints = mainPoints; navPathLabel = mainLabel + (alarmInfo.empty() ? "" : " [" + alarmInfo + "]"); navPathLength = length;
+        navPathPoints = mainPoints; navPathLabel = mainLabel + (coarseSegments ? " [course segments: local path unverified]" : "") + (alarmInfo.empty() ? "" : " [" + alarmInfo + "]"); navPathLength = length;
         navPathDoors = doors; navPathLockedDoors = locked;
         navPrepPathPoints = prepPoints; navPrepPathLabel = prepLabel; navPrepPathLength = prepLength;
     }
