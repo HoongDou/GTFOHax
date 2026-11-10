@@ -1353,17 +1353,17 @@ namespace ESP
     };
 
     // Cache a rooted managed path; reuse it only from the game thread.
-    static bool AppendWalkPath(const app::Vector3& from, const app::Vector3& to, std::vector<app::Vector3>& points)
+    static bool AppendWalkPath(const app::Vector3& from, const app::Vector3& to, std::vector<app::Vector3>& points, bool allowPartial = false)
     {
-        struct Entry { app::Vector3 from, to; std::vector<app::Vector3> corners; bool ok; ULONGLONG stamp; void* player; };
+        struct Entry { app::Vector3 from, to; std::vector<app::Vector3> corners; bool ok; ULONGLONG stamp; void* player; bool partial; };
         static std::vector<Entry> cache;
         const auto now = GetTickCount64();
         auto exact=[](const app::Vector3& a,const app::Vector3& b) { return a.x==b.x && a.y==b.y && a.z==b.z; };
         for (const auto& entry:cache)
-            if (entry.player==G::localPlayer && now-entry.stamp<500 && exact(entry.from,from) && exact(entry.to,to))
+            if (entry.player==G::localPlayer && entry.partial==allowPartial && now-entry.stamp<500 && exact(entry.from,from) && exact(entry.to,to))
             {
                 ++navWork.localHits;
-                if (entry.ok) for (const auto& point:entry.corners)
+                if (entry.ok || allowPartial) for (const auto& point:entry.corners)
                     if (points.empty() || Distance3(points.back(),point)>0.05f) points.push_back(point);
                 return entry.ok;
             }
@@ -1381,7 +1381,7 @@ namespace ESP
         } } timer{started};
         const auto remember=[&](bool ok,const std::vector<app::Vector3>& corners) {
             if(cache.size()>=512) cache.erase(cache.begin());
-            cache.push_back({from,to,corners,ok,now,G::localPlayer});
+            cache.push_back({from,to,corners,ok,now,G::localPlayer,allowPartial});
             return ok;
         };
         auto unavailable=[&](const char* stage) {
@@ -1418,8 +1418,9 @@ namespace ESP
                 && hit.m_Position.y<=position.y+0.25f && position.y-hit.m_Position.y<=2.0f;
         };
         bool sampled=path && sampleFloor(from,start) && sampleFloor(to,goal);
-        bool complete=sampled && app::NavMesh_CalculatePath(start.m_Position,goal.m_Position,-1,path,NULL)
-            && static_cast<int>(app::NavMeshPath_get_status(path,NULL))==0;
+        const bool calculated=sampled && app::NavMesh_CalculatePath(start.m_Position,goal.m_Position,-1,path,NULL);
+        const int pathStatus=calculated?static_cast<int>(app::NavMeshPath_get_status(path,NULL)):2;
+        const bool complete=calculated && pathStatus==0;
         if(!complete)
         {
             static ULONGLONG lastFailure=0;
@@ -1430,7 +1431,7 @@ namespace ESP
                     from.x,from.y,from.z,to.x,to.y,to.z,navWork.localCalls);
                 il2cppi_log_write(line);
             }
-            return remember(false,{});
+            if(!allowPartial || !calculated || pathStatus!=1)return remember(false,{});
         }
         auto corners = app::NavMeshPath_get_corners(path, NULL);
         if (!corners || corners->max_length < 2 || corners->max_length > 4096) return false;
@@ -1439,7 +1440,8 @@ namespace ESP
                 points.push_back(corners->vector[i]);
         std::vector<app::Vector3> saved;
         for(size_t i=0;i<corners->max_length;++i) saved.push_back(corners->vector[i]);
-        return remember(true,saved);
+        remember(complete,saved);
+        return complete;
     }
 
     struct FineRuntime
@@ -1629,21 +1631,31 @@ namespace ESP
         if (points.size() < 2) return false;
         // Prefer one complete walking corridor: intermediate room/portal centres may sit across a wall.
         std::vector<app::Vector3> whole{points.front()};
-        if(FiniteRoutePoint(points.back()) && AppendWalkPath(points.front(),points.back(),whole))
+        if(FiniteRoutePoint(points.back()) && AppendWalkPath(points.front(),points.back(),whole,preserveCourseRoute))
         {
             if(Distance3(whole.back(),points.back())>0.05f)whole.push_back(points.back());
             points=std::move(whole);return true;
         }
-        bool complete = true;
-        std::vector<app::Vector3> refined{points.front()};
-        for (size_t i = 1; i < points.size(); ++i)
+        const bool partialPrefix=whole.size()>1;
+        bool complete = !partialPrefix;
+        std::vector<app::Vector3> refined=partialPrefix?whole:std::vector<app::Vector3>{points.front()};
+        size_t resume=1;
+        if(partialPrefix) {
+            float nearest=FLT_MAX;
+            for(size_t i=1;i<points.size();++i) {
+                const float distance=Distance3(whole.back(),points[i]);
+                if(distance<nearest){nearest=distance;resume=i;}
+            }
+        }
+        for (size_t i = resume; i < points.size(); ++i)
         {
             if (!FiniteRoutePoint(points[i])) { refined.push_back(points[i]);complete=false;continue; }
             if (!FiniteRoutePoint(refined.back())) {refined.push_back(points[i]);continue;}
             const size_t before = refined.size();
-            if (!AppendWalkPath(refined.back(), points[i], refined))
+            if (!AppendWalkPath(refined.back(), points[i], refined,preserveCourseRoute))
             {
-                refined.resize(before);
+                // Partial results contain valid corners up to the disconnected/closed boundary.
+                if(!preserveCourseRoute)refined.resize(before);
                 complete = false;
                 if (!preserveCourseRoute) return false;
                 refined.push_back(points[i]);
