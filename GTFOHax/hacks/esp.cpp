@@ -424,25 +424,34 @@ namespace ESP
         // list stays empty and the only "objective" is the exit marker. Fill them once, here, on the
         // game thread - a handful of attempts, then give up so a level with nothing never loops.
         {
-            size_t items = 0, carry = 0, hsu = 0;
+            size_t items = 0, carry = 0, hsu = 0, bulkheads = 0, terminals = 0, generators = 0, keys = 0;
             { std::lock_guard<std::mutex> lk(G::worldItemsMtx);  items = worldItems.size(); }
             { std::lock_guard<std::mutex> lk(G::worldCarryMtx);  carry = worldCarryItems.size(); }
             { std::lock_guard<std::mutex> lk(G::worldHSUMtx);    hsu   = worldHSUItems.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldBulkheadMtx); bulkheads = worldBulkheadDCs.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldTerminalsMtx); terminals = worldTerminals.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldGeneratorMtx); generators = worldGeneratorClusters.size() + worldGenerators.size(); }
+            { std::lock_guard<std::mutex> lk(G::worldKeyMtx);    keys  = worldKeys.size(); }
 
             static ULONGLONG s_lastAutoRescan = 0;
             static int s_autoRescans = 0;
             const ULONGLONG autoNow = GetTickCount64();
-            if (items == 0 && carry == 0 && hsu == 0 && s_autoRescans < 1 && autoNow - s_lastAutoRescan > 3000)
+            // Check all critical lists, allow up to 3 retries with longer intervals
+            const bool anyEmpty = (items == 0 || carry == 0 || hsu == 0 || bulkheads == 0 || terminals == 0 || generators == 0 || keys == 0);
+            if (anyEmpty && s_autoRescans < 3 && autoNow - s_lastAutoRescan > 3000)
             {
                 s_lastAutoRescan = autoNow;
                 s_autoRescans++;
-                il2cppi_log_write("AutoRescan: world lists empty, rebuilding (" + std::to_string(s_autoRescans) + "/1)");
+                il2cppi_log_write("AutoRescan: world lists incomplete, rebuilding (" + std::to_string(s_autoRescans) + "/3)"
+                    + " items=" + std::to_string(items) + " carry=" + std::to_string(carry) + " hsu=" + std::to_string(hsu)
+                    + " bulkheads=" + std::to_string(bulkheads) + " terminals=" + std::to_string(terminals)
+                    + " generators=" + std::to_string(generators) + " keys=" + std::to_string(keys));
                 Rescan();
             }
-            else if (items > 0 || carry > 0 || hsu > 0)
+            else if (!anyEmpty)
             {
                 // Lists are populated again: reset the budget so the next mid-level injection (a new
-                // level, or a re-inject) gets its own attempts. Without this the counter stays at 5
+                // level, or a re-inject) gets its own attempts. Without this the counter stays at 3
                 // forever and auto-rescan silently stops working.
                 s_autoRescans = 0;
                 s_lastAutoRescan = 0;
@@ -2086,14 +2095,9 @@ namespace ESP
                     const bool sameGeometry = !changed && !manualChanged && geometryPlayerNode == playerNode
                         && geometryPortals == portals && Distance3(geometryTarget,chosen->position)<0.05f
                         && now-geometryStamp<1000 && mainPoints.size()>=2;
-                    // Anti-flicker: if player moved to adjacent node but still near the path start, keep geometry
-                    const bool nearPathStart = mainPoints.size() >= 2 && Distance3(mainPoints[0], playerPos) < 2.5f;
-                    const bool stableGeometry = sameGeometry || (nearPathStart && !changed && !manualChanged 
-                        && geometryPortals == portals && Distance3(geometryTarget,chosen->position)<0.05f 
-                        && now-geometryStamp<1000);
 
 
-                    if (stableGeometry) next=mainPoints;
+                    if (sameGeometry) next=mainPoints;
                     else {
                         coarseSegments = false;
                         if (!fineNavigationEnabled || !FindFineRoute(playerNode,targetNode,playerPos,chosen->position,next))
@@ -2151,7 +2155,7 @@ namespace ESP
             }
             else if (!requirement.portal && !optionalDC) { prepPoints.clear(); prepLabel.clear(); }
         }
-        if (!requirement.portal && playerNode && now - optionalPoll >= interval)
+        if (playerNode && now - optionalPoll >= interval)
         {
             optionalPoll = now;
             std::vector<app::Vector3> optionalPoints; std::string optionalLabel;
