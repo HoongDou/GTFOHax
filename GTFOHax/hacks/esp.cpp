@@ -1197,6 +1197,16 @@ namespace ESP
     {
         if(outNode)*outNode=nullptr;
         if(!dataBlockId || !G::localPlayer)return KeyLocation::NotObserved;
+        // Pocket keys survive destruction of the world pickup; this also works on mid-level injection.
+        if(app::PlayerBackpackManager_HasPocketItem_Local(dataBlockId,NULL))
+        {outPos=G::localPlayer->fields._.m_position;outLabel="Key (local inventory)";return KeyLocation::Carried;}
+        for(int32_t slot=0;slot<4;++slot) {
+            int32_t index=slot;app::PlayerAgent* player=nullptr;
+            if(!app::PlayerManager_2_TryGetPlayerAgent(&index,&player,NULL)||!player)continue;
+            auto owner=app::PlayerAgent_get_Owner(player,NULL);
+            if(owner && app::PlayerBackpackManager_HasPocketItem(dataBlockId,owner,NULL))
+            {outPos=player->fields._.m_position;outLabel="Key (team inventory)";return KeyLocation::Carried;}
+        }
         auto playerNode=PlayerCourseNode();
         std::lock_guard<std::mutex> lock(G::worldKeyMtx);
         WorldKeyItem* best=nullptr;app::AIG_CourseNode* bestNode=nullptr;
@@ -1242,6 +1252,9 @@ namespace ESP
         PrepRequirement r;
         if (!HasPrepAction(ClassifyPortal(portal))) return r;
         r.portal = portal; r.approach = approach;
+        auto door=FieldPtrOf(portal,"m_door");
+        auto scan=reinterpret_cast<app::Transform*>(FieldPtrOf(door,"m_bioScanAlign"));
+        if(scan && IsUnityObjectAlive(scan))r.approach=app::Transform_get_position(scan,NULL);
         uint32_t bulkheadKey = 0;
         ReadDoorLockRequirement(portal, r.key, bulkheadKey, r.puzzle, &r.controller);
         if (!r.key) r.key = bulkheadKey;
