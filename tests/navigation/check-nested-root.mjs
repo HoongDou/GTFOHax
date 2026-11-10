@@ -1,0 +1,17 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const source=fs.readFileSync(new URL('../../GTFOHax/hacks/esp.cpp',import.meta.url),'utf8');
+const a=source.indexOf('    static bool ResolveNearbyBulkhead('),b=source.indexOf('    void UpdateNavPath()',a);
+const body=source.slice(a,b);
+assert(body.includes('bool objectivePlan=false'));
+assert(body.includes('nullptr,false,nullptr,!objectivePlan'));
+assert(body.includes('root.identity && !best'));
+assert(body.includes('waiting for previously observed objective'));
+assert(body.includes('if(root.chain!=currentChain)'));
+assert(body.includes('root.dimension!=dimension'));
+assert(body.includes('FieldPtrOf(best->node,"m_dimension")!=FieldPtrOf(from,"m_dimension")'));
+assert(body.includes('waiting for route prerequisite'));
+const rootSelection=body.slice(body.indexOf('const int currentChain='),body.indexOf('auto replicator='));
+assert(!rootSelection.includes('false,nullptr,true'));
+assert(!body.includes('HSU_883'));
+console.log('PASS: root identity/chain/dimension guards, distinct missing data, conditional planning versus key reachability; static wiring checks only');
