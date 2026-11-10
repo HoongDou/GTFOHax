@@ -479,6 +479,8 @@ namespace ESP
     };
     extern std::vector<NavTarget> navTargets;
     extern int navSelectedLayer;
+    extern bool fineNavigationEnabled;
+    extern std::string fineNavigationStatus;
     extern uintptr_t navManualTarget;
     extern std::vector<NavTarget> navTargetHistory;
 

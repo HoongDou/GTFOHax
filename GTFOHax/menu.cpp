@@ -806,6 +806,11 @@ void RenderTabMisc()
 
     // Navigation controls get their own block instead of being squeezed onto one line.
     ImGui::Checkbox("Objective assistant", &G::navAssistantEnabled);
+    ImGui::Checkbox("Fine navigation (experimental)", &ESP::fineNavigationEnabled);
+    if (ESP::fineNavigationEnabled) {
+        std::lock_guard<std::mutex> lock(G::navMtx);
+        ImGui::TextUnformatted(ESP::fineNavigationStatus.c_str());
+    }
     ImGui::Combo("Navigation objective layer", &ESP::navSelectedLayer, "Main\0Secondary\0Overload\0");
     std::vector<ESP::NavTarget> objectiveChoices;
     uintptr_t selectedTarget = 0;

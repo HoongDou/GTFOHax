@@ -1,4 +1,5 @@
 #include "esp.h"
+#include "fine-nav.h"
 #include "helpers.h"
 #include <cstring>
 #include <unordered_map>
@@ -69,6 +70,8 @@ namespace ESP
     std::vector<WorldPlacedRect> worldPlacedRects;
     std::vector<NavTarget> navTargets;
     int navSelectedLayer = 0;
+    bool fineNavigationEnabled = false;
+    std::string fineNavigationStatus = "Disabled";
     uintptr_t navManualTarget = 0;
     std::vector<NavTarget> navTargetHistory;
     static app::eDimensionIndex__Enum navTargetDimension = static_cast<app::eDimensionIndex__Enum>(0);
@@ -1282,6 +1285,163 @@ namespace ESP
         return true;
     }
 
+    struct FineRuntime
+    {
+        std::vector<FineNav::Vertex> graph;
+        std::vector<void*> objects;
+        std::unordered_map<void*, uint32_t> index;
+        std::unordered_map<void*, void*> portalByGate;
+        std::vector<uintptr_t> gates;
+        std::vector<bool> traversable;
+        size_t edgeNode = 0;
+        int edgeOffset = 0;
+        bool ready = false, incomplete = false;
+        void* player = nullptr;
+        void* clusters = nullptr;
+        int clusterCount = 0;
+        app::eDimensionIndex__Enum dimension{};
+    };
+    static FineRuntime fineRuntime;
+
+    // Dispatch the concrete managed getter: never write AI SearchID or reuse its pathfinder.
+    static void* FineGetter(void* object, const char* name)
+    {
+        if (!object) return nullptr;
+        auto klass = il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(object));
+        const MethodInfo* method = nullptr;
+        for (int depth=0; klass && depth<12; ++depth,klass=il2cpp_class_get_parent(klass))
+            if ((method = reinterpret_cast<const MethodInfo*>(il2cpp_class_get_method_from_name(klass,name,0)))) break;
+        if (!method) return nullptr;
+        Il2CppException* exception = nullptr;
+        return il2cpp_runtime_invoke(method,object,nullptr,&exception);
+    }
+    static bool FineBool(void* object, const char* name)
+    {
+        auto boxed = reinterpret_cast<Il2CppObject*>(FineGetter(object,name));
+        return boxed && *reinterpret_cast<bool*>(il2cpp_object_unbox(boxed));
+    }
+    static bool FinePosition(void* object, app::Vector3& position)
+    {
+        auto boxed = reinterpret_cast<Il2CppObject*>(FineGetter(object,"get_Position"));
+        if (!boxed) return false;
+        position = *reinterpret_cast<app::Vector3*>(il2cpp_object_unbox(boxed));
+        return std::isfinite(position.x) && std::isfinite(position.y) && std::isfinite(position.z);
+    }
+    static FineNav::Point FinePoint(app::Vector3 p) { return {p.x,p.y,p.z}; }
+    static app::Vector3 WorldPoint(FineNav::Point p) { return {p.x,p.y,p.z}; }
+
+    static void UpdateFineSnapshot()
+    {
+        if (!fineNavigationEnabled || !G::localPlayer) return;
+        auto clusters = app::AIG_NodeCluster_get_AllNodeClusters(NULL);
+        const int count = ListSizeOf(clusters);
+        auto& f=fineRuntime;
+        const auto dimension=G::localPlayer->fields._.m_dimensionIndex;
+        if (f.player!=G::localPlayer || f.dimension!=dimension || f.clusters!=clusters || f.clusterCount!=count)
+        {
+            f={};f.player=G::localPlayer;f.dimension=dimension;f.clusters=clusters;f.clusterCount=count;
+            auto playerNode=PlayerCourseNode();
+            void* playerDimension=FieldPtrOf(playerNode,"m_dimension");
+            for(int i=0;i<count && i<4096;++i)
+            {
+                auto cluster=ListItemOf(clusters,i);
+                auto room=FieldPtrOf(cluster,"m_courseNode");
+                if(!room || FieldPtrOf(room,"m_dimension")!=playerDimension) continue;
+                auto portals=FieldPtrOf(room,"m_portals");
+                for(int j=0;j<ListSizeOf(portals);++j) {
+                    auto portal=ListItemOf(portals,j);auto gate=FieldPtrOf(portal,"m_gate");
+                    if(gate) f.portalByGate[gate]=portal;
+                }
+                auto nodes=FieldPtrOf(cluster,"m_nodes");
+                for(int j=0;j<ListSizeOf(nodes);++j)
+                {
+                    auto object=ListItemOf(nodes,j);
+                    if(!object || f.index.count(object)) continue;
+                    if(f.graph.size()>=65536) {f.incomplete=true;break;}
+                    // Jump is the sole special traversal in this dump. Enemy jump links are not player links.
+                    if(FineBool(object,"get_HasSpecialTraversal")) continue;
+                    app::Vector3 pos{};if(!FinePosition(object,pos)) continue;
+                    f.index[object]=static_cast<uint32_t>(f.graph.size());
+                    f.objects.push_back(object);f.graph.push_back({FinePoint(pos),reinterpret_cast<uintptr_t>(room),{}});
+                    f.gates.push_back(reinterpret_cast<uintptr_t>(FineGetter(object,"get_Gate")));
+                    f.traversable.push_back(FineBool(object,"get_IsTraversable"));
+                }
+            }
+            if(count>4096) f.incomplete=true;
+        }
+        // Native path calculations are budgeted per frame, never a full-map blocking loop.
+        for(int budget=0; budget<4 && f.edgeNode<f.objects.size();++budget)
+        {
+            auto links=FineGetter(f.objects[f.edgeNode],"get_Links");
+            if(f.edgeOffset>=ListSizeOf(links)) {++f.edgeNode;f.edgeOffset=0;continue;}
+            auto linked=ListItemOf(links,f.edgeOffset++);auto found=f.index.find(linked);
+            if(found==f.index.end()) continue;
+            const auto a=static_cast<uint32_t>(f.edgeNode), b=found->second;
+            const auto gate=f.gates[b]?f.gates[b]:f.gates[a];
+            if((!f.traversable[a] || !f.traversable[b]) && !gate) continue;
+            if(gate && !f.portalByGate.count(reinterpret_cast<void*>(gate))) continue;
+            std::vector<app::Vector3> corners{WorldPoint(f.graph[a].position)};
+            if(!AppendWalkPath(corners.front(),WorldPoint(f.graph[b].position),corners)) continue;
+            FineNav::Edge edge;edge.to=b;edge.cost=0;edge.gate=gate;
+            for(size_t k=0;k<corners.size();++k) {
+                edge.corners.push_back(FinePoint(corners[k]));
+                if(k) edge.cost+=Distance3(corners[k-1],corners[k]);
+            }
+            edge.cost=(std::max)(edge.cost,FineNav::Distance(f.graph[a].position,f.graph[b].position));
+            f.graph[a].edges.push_back(std::move(edge));
+        }
+        f.ready=f.edgeNode>=f.objects.size() && !f.graph.empty() && !f.incomplete;
+        std::lock_guard<std::mutex> lock(G::navMtx);
+        fineNavigationStatus=(f.ready?"Ready (validated subset) ":f.incomplete?"Capped / incomplete ":"Building ")
+            +std::to_string(f.graph.size())+" nodes, "+std::to_string(f.edgeNode)+" processed";
+    }
+
+    static bool FindFineRoute(app::AIG_CourseNode* from, app::AIG_CourseNode* goal,
+        const app::Vector3& startPos,const app::Vector3& goalPos,std::vector<app::Vector3>& points)
+    {
+        auto& f=fineRuntime;
+        if(!f.ready || !from || !goal) return false;
+        auto graph=f.graph;
+        for(auto& vertex:graph)
+            for(auto& edge:vertex.edges)
+                if(edge.gate) {
+                    auto portal=f.portalByGate[reinterpret_cast<void*>(edge.gate)];
+                    if(ClassifyPortal(portal)!=DoorRouteState::Passable) edge.cost=INFINITY;
+                    else edge.cost+=PortalExtraCost(portal);
+                }
+        const uint32_t start=static_cast<uint32_t>(graph.size()), end=start+1;
+        graph.push_back({FinePoint(startPos),reinterpret_cast<uintptr_t>(from),{}});
+        graph.push_back({FinePoint(goalPos),reinterpret_cast<uintptr_t>(goal),{}});
+        // Several locally verified endpoint links avoid blindly choosing the nearest voxel across a wall.
+        auto attach=[&](uint32_t endpoint,app::AIG_CourseNode* room,bool outgoing) {
+            std::vector<std::pair<float,uint32_t>> candidates;
+            for(uint32_t i=0;i<start;++i)
+                if(graph[i].room==reinterpret_cast<uintptr_t>(room))
+                    candidates.push_back({FineNav::Distance(graph[i].position,graph[endpoint].position),i});
+            std::sort(candidates.begin(),candidates.end());
+            int accepted=0;
+            for(const auto& candidate:candidates) {
+                if(accepted>=8) break;
+                const auto a=outgoing?endpoint:candidate.second,b=outgoing?candidate.second:endpoint;
+                std::vector<app::Vector3> corners{WorldPoint(graph[a].position)};
+                if(!AppendWalkPath(corners.front(),WorldPoint(graph[b].position),corners)) continue;
+                FineNav::Edge edge;edge.to=b;edge.cost=0;
+                for(size_t k=0;k<corners.size();++k) {edge.corners.push_back(FinePoint(corners[k]));if(k)edge.cost+=Distance3(corners[k-1],corners[k]);}
+                edge.cost=(std::max)(edge.cost,FineNav::Distance(graph[a].position,graph[b].position));
+                graph[a].edges.push_back(std::move(edge));++accepted;
+            }
+        };
+        attach(start,from,true);attach(end,goal,false);
+        auto astar=FineNav::Search(graph,start,end,true);
+        auto oracle=FineNav::Search(graph,start,end,false);
+        if(!FineNav::Equivalent(astar,oracle) || !astar.found) return false;
+        std::vector<app::Vector3> result{startPos};
+        for(size_t i=0;i<astar.edges.size();++i)
+            for(const auto& corner:graph[astar.vertices[i]].edges[astar.edges[i]].corners)
+                if(Distance3(result.back(),WorldPoint(corner))>0.05f) result.push_back(WorldPoint(corner));
+        points=std::move(result);return points.size()>=2;
+    }
+
     static void RefineWalkPolyline(std::vector<app::Vector3>& points)
     {
         if (points.size() < 2) return;
@@ -1622,6 +1782,7 @@ namespace ESP
     {
         if (!G::navAssistantEnabled || !G::localPlayer)
             return;
+        UpdateFineSnapshot();
         const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
         const auto playerPos = G::localPlayer->fields._.m_position;
         auto playerNode = PlayerCourseNode();
@@ -1781,7 +1942,8 @@ namespace ESP
                         }
                     }
                     next.push_back(chosen->position);
-                    RefineWalkPolyline(next);
+                    if (!fineNavigationEnabled || !FindFineRoute(playerNode,targetNode,playerPos,chosen->position,next))
+                        RefineWalkPolyline(next);
                     // Preserve a consumed leading doorway when an otherwise identical route is rebuilt.
                     if (mainPoints.size() >= 2 && next.size() > mainPoints.size()
                         && Distance3(next.back(), mainPoints.back()) < 0.1f
