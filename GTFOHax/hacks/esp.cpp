@@ -742,6 +742,8 @@ namespace ESP
         // log means the name lookup failed, not that the value was null.
         int fieldDepth = -1;
         const char* playerClassName = "?";
+        static int s_logged = 0;
+        if (s_logged < 3)
         {
             auto klass = il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(G::localPlayer));
             playerClassName = klass ? il2cpp_class_get_name(klass) : "?";
@@ -766,7 +768,6 @@ namespace ESP
         }
         app::AIG_CourseNode* chosen = field ? field : sampled;
 
-        static int s_logged = 0;
         if (s_logged < 3)
         {
             s_logged++;
@@ -1971,7 +1972,7 @@ namespace ESP
             const NavTarget* chosen = nullptr;
             int bestClass = 4;
             float bestCost = FLT_MAX;
-            const bool retainCurrent = previous && !mainPower && !carryChanged && !manualChanged && !dimensionChanged;
+            const bool retainCurrent = previous && !mainPoints.empty() && !mainPower && !carryChanged && !manualChanged && !dimensionChanged;
             if (retainCurrent) chosen = previous;
             for (const auto& t : targets)
             {
