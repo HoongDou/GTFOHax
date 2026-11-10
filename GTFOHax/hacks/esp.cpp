@@ -1946,6 +1946,15 @@ namespace ESP
     {
         const auto playerPos = G::localPlayer->fields._.m_position;
         const int layer = navBranchLayer;
+        struct RootContext {
+            void* player=nullptr; int layer=-1; app::eDimensionIndex__Enum dimension{};
+            app::LG_BulkheadDoorController_Core* controller=nullptr;
+            uintptr_t identity=0; int chain=-1; bool observed=false; NavTarget last;
+        };
+        static RootContext root;
+        if(root.player!=G::localPlayer || root.layer!=layer || root.dimension!=dimension
+            || root.controller!=active)
+        {root={};root.player=G::localPlayer;root.layer=layer;root.dimension=dimension;root.controller=active;}
         if (layer < 1 || layer > 2) return false;
         auto connectedDoor = [&](app::LG_BulkheadDoorController_Core* dc) {
             app::LG_SecurityDoor* door = nullptr;
@@ -2005,6 +2014,7 @@ namespace ESP
                 {best=dc.bulkheadDC;bestClass=category;bestCost=cost;}
             }
             active=best;
+            root.controller=active;
             static ULONGLONG lastDiagnostic=0;
             if(!best && GetTickCount64()-lastDiagnostic>5000){
                 lastDiagnostic=GetTickCount64();
@@ -2012,13 +2022,14 @@ namespace ESP
                     +" keyMissing="+std::to_string(keyMissing)+" nodeMissing="+std::to_string(nodeMissing)+" routeBlocked="+std::to_string(noRoute)+rejected);
             }
         }
-        auto routeTo = [&](const app::Vector3& position, app::AIG_CourseNode* node, const std::string& name) {
+        auto routeTo = [&](const app::Vector3& position, app::AIG_CourseNode* node, const std::string& name, bool objectivePlan=false) {
             if (!node)
                 for (float sample:{2.0f,4.0f,8.0f})
                     if(app::AIG_CourseNode_TryGetCourseNode(dimension,position,sample,&node,NULL)&&node)break;
             if(!node) {label="Branch: waiting for target node";return false;}
             std::vector<app::AIG_CourseNode*> chain;std::vector<void*> portals;float cost=0;
-            if(!FindCoursePath(from,node,chain,cost,&portals,nullptr,false,nullptr,true)) {label="Branch: no planned route";return false;}
+            if(!FindCoursePath(from,node,chain,cost,&portals,nullptr,false,nullptr,!objectivePlan))
+            {label=objectivePlan?"Branch: root objective blocked / route unknown":"Branch: no reachable key/DC route";return false;}
             std::vector<app::Vector3> next{G::localPlayer->fields._.m_position};
             
             for(size_t i=1;i<chain.size();++i) {
@@ -2056,19 +2067,47 @@ namespace ESP
                     return routeTo(doorPos,nullptr,"Branch: unlocked Bulkhead door");
                 visitedDoor=door;
             }
-            const NavTarget* best=nullptr;float bestCost=FLT_MAX;int bestClass=3;
+            const int currentChain=app::WardenObjectiveManager_GetCurrentChainIndex(static_cast<app::LG_LayerType__Enum>(layer),NULL);
+            if(root.chain!=currentChain) {root.identity=0;root.observed=false;root.chain=currentChain;}
+            const NavTarget* best=nullptr;
+            bool completed=false,missingNode=false;
             for(const auto& t:targets) {
-                if(t.layer!=layer||t.solved||t.held||!t.node||(!t.mainObjective&&!t.generatorTarget))continue;
-                if(t.chain!=app::WardenObjectiveManager_GetCurrentChainIndex(static_cast<app::LG_LayerType__Enum>(layer),NULL))continue;
-                std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=0;
-                if(!FindCoursePath(from,t.node,chain,cost,nullptr,nullptr,false,nullptr,true))continue;
-                std::vector<app::Vector3> walk{playerPos};
-                if(category==0 && AppendWalkPath(playerPos,t.position,walk))cost=WalkPolylineLength(walk);
-                else cost+=Distance3(t.position,app::AIG_CourseNode_get_Position(t.node,NULL));
-                if(category<bestClass||(category==bestClass&&cost<bestCost)){best=&t;bestCost=cost;bestClass=category;}
+                if(t.identity!=root.identity || t.layer!=layer || t.chain!=currentChain)continue;
+                if(t.solved || t.held){completed=true;root.identity=0;root.observed=false;break;}
+                best=&t;break;
             }
-            if(!best){label="Branch L"+std::to_string(layer)+": waiting for active objective objects";return false;}
-            return routeTo(best->position,best->node,"Branch L"+std::to_string(layer)+" #"+std::to_string(best->chain)+" "+best->label);
+            if(root.identity && !best) {
+                label="Branch L"+std::to_string(layer)+" #"+std::to_string(currentChain)
+                    +": waiting for previously observed objective "+root.last.label;
+                return false; // Do not reinterpret lost data as completion or use a stale scene pointer.
+            }
+            float bestCost=FLT_MAX;int bestClass=3;
+            if(!best) for(const auto& t:targets) {
+                if(t.layer!=layer || t.chain!=currentChain || t.solved || t.held
+                    || (!t.mainObjective && !t.generatorTarget))continue;
+                if(!t.node){missingNode=true;continue;}
+                if(FieldPtrOf(t.node,"m_dimension")!=FieldPtrOf(from,"m_dimension"))continue;
+                std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=0;
+                if(!FindCoursePath(from,t.node,chain,cost,nullptr,nullptr,true)) {
+                    category=1;
+                    if(!FindCoursePath(from,t.node,chain,cost))continue;
+                }
+                cost+=Distance3(t.position,app::AIG_CourseNode_get_Position(t.node,NULL));
+                if(category<bestClass || (category==bestClass && cost<bestCost))
+                {best=&t;bestCost=cost;bestClass=category;}
+            }
+            if(!best) {
+                label="Branch L"+std::to_string(layer)+" #"+std::to_string(currentChain)
+                    +(completed?": objective completed; waiting for next task":missingNode?": waiting for objective node / dimension":": no observed unfinished objective or route");
+                return false;
+            }
+            if(!best->node || FieldPtrOf(best->node,"m_dimension")!=FieldPtrOf(from,"m_dimension"))
+            {label="Branch: root objective node unavailable in this dimension";return false;}
+            root.identity=best->identity;root.observed=true;root.last=*best;
+            const bool ok=routeTo(best->position,best->node,"Branch L"+std::to_string(layer)
+                +" #"+std::to_string(best->chain)+" "+best->label,true);
+            if(branchRequirement.portal) label+=" [waiting for route prerequisite]";
+            return ok;
         }
         auto replicator=active->fields.m_stateReplicator;
         if(!replicator)return false;
