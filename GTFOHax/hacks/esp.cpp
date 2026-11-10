@@ -35,6 +35,7 @@ namespace ESP
     static bool BuildPrepPath(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* fromNode,
                               const app::Vector3& targetPos, std::vector<app::Vector3>& outPoints, float& outLength,
                               app::AIG_CourseNode* knownTarget = nullptr, float* outCost = nullptr);
+    static int navSearches = 0;
     static float Distance3(const app::Vector3& a, const app::Vector3& b);
     static void* FieldPtrOf(void* object, const char* fieldName);
     static void ForEachDictEntry(void* dictionary, const std::function<void(uint8_t*)>& callback);
@@ -804,6 +805,7 @@ namespace ESP
                                std::vector<void*>* outPortals = nullptr,
                                int* outVisited = nullptr, bool reachableOnly = false, RouteSearchResult* result = nullptr)
     {
+        ++navSearches;
         if (result) *result = RouteSearchResult::Unknown;
         outChain.clear();
         if (outPortals) outPortals->clear();
@@ -1278,7 +1280,7 @@ namespace ESP
     struct NavigationFrameScope
     {
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-        NavigationFrameScope() { navWork = {}; }
+        NavigationFrameScope() { navWork = {}; navSearches = 0; }
         ~NavigationFrameScope()
         {
             const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
@@ -1289,7 +1291,7 @@ namespace ESP
                 last=now;
                 char line[256];
                 snprintf(line,sizeof(line),"NavPerf: total=%.2fms local=%.2fms calls=%d cached=%d deferred=%d searches=%d fine=%d",
-                    ms,navWork.localMs,navWork.localCalls,navWork.localHits,navWork.localDeferred,navWork.searches,fineNavigationEnabled?1:0);
+                    ms,navWork.localMs,navWork.localCalls,navWork.localHits,navWork.localDeferred,navSearches,fineNavigationEnabled?1:0);
                 il2cppi_log_write(line);
             }
         }
@@ -1900,6 +1902,10 @@ namespace ESP
         static int doors = 0, locked = 0;
         static std::string alarmInfo;
         static bool coarseSegments = false;
+        static std::vector<void*> geometryPortals;
+        static app::Vector3 geometryTarget{};
+        static app::AIG_CourseNode* geometryPlayerNode = nullptr;
+        static ULONGLONG geometryStamp = 0;
         // Door on the current route that still needs something before it opens.
         static PrepRequirement requirement;
         static ULONGLONG prepPoll = 0;
@@ -1965,8 +1971,11 @@ namespace ESP
             const NavTarget* chosen = nullptr;
             int bestClass = 4;
             float bestCost = FLT_MAX;
+            const bool retainCurrent = previous && !mainPower && !carryChanged && !manualChanged && !dimensionChanged;
+            if (retainCurrent) chosen = previous;
             for (const auto& t : targets)
             {
+                if (retainCurrent) break;
                 if (t.label == "Exit") continue;
                 if (!t.node || t.held) continue;
                 if (navManualTarget)
@@ -2044,9 +2053,16 @@ namespace ESP
                         }
                     }
                     next.push_back(chosen->position);
-                    coarseSegments = false;
-                    if (!fineNavigationEnabled || !FindFineRoute(playerNode,targetNode,playerPos,chosen->position,next))
-                        coarseSegments = !RefineWalkPolyline(next, true);
+                    const bool sameGeometry = !changed && !manualChanged && geometryPlayerNode == playerNode
+                        && geometryPortals == portals && Distance3(geometryTarget,chosen->position)<0.05f
+                        && now-geometryStamp<1000 && mainPoints.size()>=2;
+                    if (sameGeometry) next=mainPoints;
+                    else {
+                        coarseSegments = false;
+                        if (!fineNavigationEnabled || !FindFineRoute(playerNode,targetNode,playerPos,chosen->position,next))
+                            coarseSegments = !RefineWalkPolyline(next, true);
+                        geometryPortals=portals;geometryTarget=chosen->position;geometryPlayerNode=playerNode;geometryStamp=now;
+                    }
                     // Preserve a consumed leading doorway when an otherwise identical route is rebuilt.
                     if (mainPoints.size() >= 2 && next.size() > mainPoints.size()
                         && Distance3(next.back(), mainPoints.back()) < 0.1f
@@ -2067,7 +2083,12 @@ namespace ESP
         }
         // Keep prerequisite identity across node changes; retire only the satisfied condition.
         if (requirement.portal && !HasPrepAction(ClassifyPortal(requirement.portal)))
-        { requirement = {}; needed = nullptr; prepPoints.clear(); prepLabel.clear(); }
+        {
+            bool breakable=false;
+            il2cppi_log_write("PrepResolved: portal="+std::to_string(reinterpret_cast<uintptr_t>(requirement.portal))
+                +" status="+std::to_string(DoorStatusOf(requirement.portal,breakable))+" scanSolved="+(ScanSolved(requirement.portal)?"1":"0"));
+            requirement = {}; needed = nullptr; prepPoints.clear(); prepLabel.clear();
+        }
         if (playerNode && now - prepPoll >= 100)
         {
             prepPoll = now;
@@ -2121,7 +2142,8 @@ namespace ESP
         if (prepLabel != s_lastPrepLog)
         {
             s_lastPrepLog = prepLabel;
-            il2cppi_log_write("Prep: " + (prepLabel.empty() ? std::string("(none)") : prepLabel));
+            il2cppi_log_write("Prep: " + (prepLabel.empty() ? std::string("(none)") : prepLabel)
+                +" portal="+std::to_string(reinterpret_cast<uintptr_t>(requirement.portal)));
         }
 
         const float length = advance(mainPoints), prepLength = advance(prepPoints);
