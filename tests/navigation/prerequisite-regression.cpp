@@ -23,7 +23,7 @@ AIG_CourseNode* LG_BulkheadDoorController_Core_get_SpawnNode(LG_BulkheadDoorCont
 }
 struct Portal{app::AIG_CourseNode*a,*b;int status=10;bool weak=false;uint32_t key=0;app::LG_PowerGenerator_Core* gen=nullptr;app::LG_BulkheadDoorController_Core* dc=nullptr;};
 struct NavTarget{std::string label;app::Vector3 position;int nodeDistance=0;bool solved=false,hasNode=true,held=false,isCell=false,mainObjective=true,generatorTarget=false;int layer=0,chain=0;uintptr_t identity=0;app::AIG_CourseNode* node=nullptr;};
-enum class DoorRouteState{Passable,Prerequisite,Unknown,Blocked};enum class RouteSearchResult{Found,NoPath,Unknown};enum class KeyLocation{NotObserved,OnGround,Carried};
+enum class DoorRouteState{Passable,Prerequisite,Scan,Unknown,Blocked};enum class RouteSearchResult{Found,NoPath,Unknown};enum class KeyLocation{NotObserved,OnGround,Carried};
 float Distance3(const app::Vector3&a,const app::Vector3&b){return std::sqrt((a.x-b.x)*(a.x-b.x)+(a.z-b.z)*(a.z-b.z));}
 int DoorStatusOf(void*p,bool& weak){weak=static_cast<Portal*>(p)->weak;return static_cast<Portal*>(p)->status;}
 void* FieldPtrOf(void*p,const char*n){if(!p)return nullptr;if(!strcmp(n,"m_portals"))return &static_cast<app::AIG_CourseNode*>(p)->portals;auto e=static_cast<Portal*>(p);if(!strcmp(n,"m_nodeA"))return e->a;if(!strcmp(n,"m_nodeB"))return e->b;return e;}
@@ -160,10 +160,12 @@ KeyLocation keyState=KeyLocation::OnGround;app::Vector3 keyPos;KeyLocation FindW
     }
 
 bool BuildPrepPath(app::eDimensionIndex__Enum,app::AIG_CourseNode*from,const app::Vector3&pos,std::vector<app::Vector3>&out,float&len,app::AIG_CourseNode*node=nullptr,float*cost=nullptr){if(!node)node=app::sample;std::vector<app::AIG_CourseNode*>chain;float c=0;if(!FindCoursePath(from,node,chain,c,nullptr,nullptr,true))return false;out={from->pos,pos};len=c;if(cost)*cost=c;return true;}
+bool HasPrepAction(DoorRouteState s){return s==DoorRouteState::Prerequisite||s==DoorRouteState::Scan;}
     struct PrepRequirement
     {
         void* portal = nullptr;
         app::Vector3 approach{};
+        app::AIG_CourseNode* approachNode = nullptr;
         uint32_t key = 0;
         app::LG_PowerGenerator_Core* generator = nullptr;
         app::LG_BulkheadDoorController_Core* controller = nullptr;
@@ -173,7 +175,7 @@ bool BuildPrepPath(app::eDimensionIndex__Enum,app::AIG_CourseNode*from,const app
     static PrepRequirement ReadPrepRequirement(void* portal, const app::Vector3& approach)
     {
         PrepRequirement r;
-        if (ClassifyPortal(portal) != DoorRouteState::Prerequisite) return r;
+        if (!HasPrepAction(ClassifyPortal(portal))) return r;
         r.portal = portal; r.approach = approach;
         uint32_t bulkheadKey = 0;
         ReadDoorLockRequirement(portal, r.key, bulkheadKey, r.puzzle, &r.controller);
@@ -203,11 +205,12 @@ bool BuildPrepPath(app::eDimensionIndex__Enum,app::AIG_CourseNode*from,const app
             {
                 const auto state = ClassifyPortal(portals[i]);
                 if (state == DoorRouteState::Unknown) return false;
-                if (state == DoorRouteState::Prerequisite)
+                if (HasPrepAction(state))
                 {
                     const auto approach = app::AIG_CourseNode_get_Position(chain[i-1], NULL);
-                    return ResolvePrep(dimension, from, ReadPrepRequirement(portals[i], approach),
-                        targets, points, label, visiting, depth + 1);
+                    auto nested = ReadPrepRequirement(portals[i], approach);
+                    nested.approachNode = chain[i-1];
+                    return ResolvePrep(dimension, from, nested, targets, points, label, visiting, depth + 1);
                 }
             }
             float length = 0;
@@ -255,7 +258,7 @@ bool BuildPrepPath(app::eDimensionIndex__Enum,app::AIG_CourseNode*from,const app
             }
             return best && routeTo(best->position, best->label, best->node);
         }
-        return routeTo(r.approach, r.puzzle ? "Door scan" : "Door (key carried)", nullptr);
+        return routeTo(r.approach, r.puzzle ? "Door scan" : "Door (key carried)", r.approachNode);
     }
 
 int main(){
@@ -263,12 +266,13 @@ app::AIG_CourseNode a{0,{0,0,0}},b{1,{10,0,0}},c{2,{20,0,0}};Portal ab{&a,&b},bc
 ab.status=2;assert(!FindCoursePath(&a,&c,chain,cost,nullptr,nullptr,false,&result)&&result==RouteSearchResult::NoPath);
 ab.status=3;ab.key=1;assert(FindCoursePath(&a,&c,chain,cost));assert(!FindCoursePath(&a,&c,chain,cost,nullptr,nullptr,true));
 ab.status=7;assert(!FindCoursePath(&a,&c,chain,cost));ab.status=16;assert(FindCoursePath(&a,&c,chain,cost,nullptr,nullptr,true));
-ab.status=-1;assert(!FindCoursePath(&a,&c,chain,cost,nullptr,nullptr,true,&result)&&result==RouteSearchResult::Unknown);ab.status=10;ab.key=0;
+ab.status=-1;assert(!FindCoursePath(&a,&c,chain,cost,nullptr,nullptr,true,&result)&&result==RouteSearchResult::Unknown);ab.status=10;ab.key=0;assert(HasPrepAction(DoorRouteState::Scan));assert(!HasPrepAction(DoorRouteState::Passable));
 app::sample=&a;keyPos=a.pos;PrepRequirement r;r.portal=&bc;r.key=1;r.approach=b.pos;std::vector<NavTarget>targets;std::vector<app::Vector3>points;std::string label;std::unordered_set<void*>visiting;
 keyState=KeyLocation::NotObserved;assert(!ResolvePrep(app::D0,&a,r,targets,points,label,visiting));assert(label=="Waiting for key data");
 keyState=KeyLocation::OnGround;assert(ResolvePrep(app::D0,&a,r,targets,points,label,visiting)&&label=="Key");
 keyState=KeyLocation::Carried;assert(ResolvePrep(app::D0,&a,r,targets,points,label,visiting));
 keyState=KeyLocation::OnGround;app::sample=&c;bc.status=3;bc.key=1;assert(!ResolvePrep(app::D0,&a,r,targets,points,label,visiting));assert(visiting.empty());
 app::sample=&a;app::DCState state;app::LG_GenericTerminalItem terminal{a.pos};app::LG_BulkheadDoorController_Core dc{{&state,&terminal},&a};r.key=0;r.controller=&dc;assert(ResolvePrep(app::D0,&a,r,targets,points,label,visiting)&&label=="Bulkhead DC (scan)");
+bc.status=4;bc.key=0;app::sample=&a;r=ReadPrepRequirement(&bc,a.pos);r.approachNode=&a;assert(r.puzzle);assert(ResolvePrep(app::D0,&a,r,targets,points,label,visiting)&&label=="Door scan");
 std::cout<<"PASS: blocked/unknown/opening doors, conditional cyan, strict prep, missing/carried keys, recursion cycle and bulkhead scan target\n";
 }

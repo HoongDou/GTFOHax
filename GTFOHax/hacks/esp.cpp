@@ -14,6 +14,8 @@ namespace ESP
     enum class DoorRouteState { Passable, Prerequisite, Scan, Unknown, Blocked };
     enum class RouteSearchResult { Found, NoPath, Unknown };
     static DoorRouteState ClassifyPortal(void* portal);
+    static bool HasPrepAction(DoorRouteState state) { return state == DoorRouteState::Prerequisite || state == DoorRouteState::Scan; }
+    static bool prepHasCoarseSegments = false;
     static app::AIG_CourseNode* PlayerCourseNode();   // defined with the field helpers below
     static int32_t ListSizeOf(void* list);
     static float   PortalExtraCost(void* portal);
@@ -1096,7 +1098,7 @@ namespace ESP
         keyId = bulkheadKeyId = 0;
         puzzle = false;
         if (bulkheadOut) *bulkheadOut = nullptr;
-        if (ClassifyPortal(portal) != DoorRouteState::Prerequisite) return;
+        if (!HasPrepAction(ClassifyPortal(portal))) return;
         bool breakable = false;
         const int status = DoorStatusOf(portal, breakable);
 
@@ -1154,6 +1156,7 @@ namespace ESP
     {
         void* portal = nullptr;
         app::Vector3 approach{};
+        app::AIG_CourseNode* approachNode = nullptr;
         uint32_t key = 0;
         app::LG_PowerGenerator_Core* generator = nullptr;
         app::LG_BulkheadDoorController_Core* controller = nullptr;
@@ -1163,7 +1166,7 @@ namespace ESP
     static PrepRequirement ReadPrepRequirement(void* portal, const app::Vector3& approach)
     {
         PrepRequirement r;
-        if (ClassifyPortal(portal) != DoorRouteState::Prerequisite) return r;
+        if (!HasPrepAction(ClassifyPortal(portal))) return r;
         r.portal = portal; r.approach = approach;
         uint32_t bulkheadKey = 0;
         ReadDoorLockRequirement(portal, r.key, bulkheadKey, r.puzzle, &r.controller);
@@ -1193,11 +1196,12 @@ namespace ESP
             {
                 const auto state = ClassifyPortal(portals[i]);
                 if (state == DoorRouteState::Unknown) return false;
-                if (state == DoorRouteState::Prerequisite)
+                if (HasPrepAction(state))
                 {
                     const auto approach = app::AIG_CourseNode_get_Position(chain[i-1], NULL);
-                    return ResolvePrep(dimension, from, ReadPrepRequirement(portals[i], approach),
-                        targets, points, label, visiting, depth + 1);
+                    auto nested = ReadPrepRequirement(portals[i], approach);
+                    nested.approachNode = chain[i-1];
+                    return ResolvePrep(dimension, from, nested, targets, points, label, visiting, depth + 1);
                 }
             }
             float length = 0;
@@ -1245,7 +1249,7 @@ namespace ESP
             }
             return best && routeTo(best->position, best->label, best->node);
         }
-        return routeTo(r.approach, r.puzzle ? "Door scan" : "Door (key carried)", nullptr);
+        return routeTo(r.approach, r.puzzle ? "Door scan" : "Door (key carried)", r.approachNode);
     }
 
     // Cache a rooted managed path; reuse it only from the game thread.
@@ -1520,7 +1524,7 @@ namespace ESP
                 outPoints.push_back(app::AIG_CourseNode_get_Position(chain[k], NULL));
         }
         outPoints.push_back(targetPos);
-        if (!RefineWalkPolyline(outPoints)) return false;
+        if (!RefineWalkPolyline(outPoints, true)) prepHasCoarseSegments = true;
         if (outPoints.size() < 2 || Distance3(outPoints.back(), targetPos) > 2.0f) return false;
 
         for (size_t k = 1; k < outPoints.size(); k++)
@@ -1961,9 +1965,10 @@ namespace ESP
                         bool breakable = true;
                         const int status = DoorStatusOf(portal, breakable);
                         if (status >= 0) { ++doors; if (ClassifyPortal(portal) == DoorRouteState::Prerequisite) ++locked; }
-                        if (!requirement.portal && ClassifyPortal(portal) == DoorRouteState::Prerequisite)
+                        if (!requirement.portal && HasPrepAction(ClassifyPortal(portal)))
                         {
                             requirement = ReadPrepRequirement(portal, app::AIG_CourseNode_get_Position(chain[k-1], NULL));
+                            requirement.approachNode = chain[k-1];
                             needed = requirement.generator;
                         }
                     }
@@ -1990,7 +1995,7 @@ namespace ESP
             }
         }
         // Keep prerequisite identity across node changes; retire only the satisfied condition.
-        if (requirement.portal && ClassifyPortal(requirement.portal) != DoorRouteState::Prerequisite)
+        if (requirement.portal && !HasPrepAction(ClassifyPortal(requirement.portal)))
         { requirement = {}; needed = nullptr; prepPoints.clear(); prepLabel.clear(); }
         if (playerNode && now - prepPoll >= 100)
         {
@@ -2007,7 +2012,9 @@ namespace ESP
             {
                 std::unordered_set<void*> visiting;
                 std::vector<app::Vector3> next; std::string label;
+                prepHasCoarseSegments = false;
                 ResolvePrep(dimension, playerNode, requirement, targets, next, label, visiting);
+                if (prepHasCoarseSegments && !next.empty()) label += " [course segments: local path unverified]";
                 prepPoints = std::move(next); prepLabel = label;
                 prepFingerprint = fingerprint;
             }
@@ -2017,7 +2024,9 @@ namespace ESP
         {
             optionalPoll = now;
             std::vector<app::Vector3> optionalPoints; std::string optionalLabel;
+            prepHasCoarseSegments = false;
             ResolveNearbyBulkhead(dimension, playerNode, optionalDC, optionalPoints, optionalLabel);
+            if (prepHasCoarseSegments && !optionalPoints.empty()) optionalLabel += " [course segments: local path unverified]";
             prepPoints = std::move(optionalPoints); prepLabel = optionalLabel;
         }
         if (!playerNode && now - validPathStamp > 750)
