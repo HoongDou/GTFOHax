@@ -1196,23 +1196,34 @@ namespace ESP
     static KeyLocation FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel, app::AIG_CourseNode** outNode)
     {
         if(outNode)*outNode=nullptr;
-        if (!dataBlockId) return KeyLocation::NotObserved;
+        if(!dataBlockId || !G::localPlayer)return KeyLocation::NotObserved;
+        auto playerNode=PlayerCourseNode();
         std::lock_guard<std::mutex> lock(G::worldKeyMtx);
-        for (auto& key : worldKeys)
+        WorldKeyItem* best=nullptr;app::AIG_CourseNode* bestNode=nullptr;
+        float bestCost=FLT_MAX;KeyLocation bestState=KeyLocation::NotObserved;
+        for(auto& key:worldKeys)
         {
-            if (!key.alive()) continue;
-            key.update();
-            auto keyItem = key.keyItem->fields.m_keyItem;
-            if (!keyItem || keyItem->fields._DataBlockID_k__BackingField != dataBlockId) continue;
-            outLabel = "Key " + il2cppi_to_string(keyItem->fields.m_keyName)
-                + "_" + std::to_string(keyItem->fields.m_keyNum);
-            outPos = key.state.placement.position;
-            if(outNode)*outNode=app::KeyItemPickup_Core_get_SpawnNode(key.keyItem,NULL);
-            if (static_cast<int>(key.state.status) == 1)
-                return KeyLocation::Carried;
-            return KeyLocation::OnGround;
+            if(!key.alive())continue;
+            key.update();auto keyItem=key.keyItem->fields.m_keyItem;
+            if(!keyItem || keyItem->fields._DataBlockID_k__BackingField!=dataBlockId)continue;
+            const bool carried=static_cast<int>(key.state.status)==1;
+            auto node=app::KeyItemPickup_Core_get_SpawnNode(key.keyItem,NULL);
+            float cost=0;
+            if(!carried) {
+                std::vector<app::AIG_CourseNode*> chain;
+                if(!node || !FindCoursePath(playerNode,node,chain,cost,nullptr,nullptr,false,nullptr,true))continue;
+                cost+=Distance3(key.state.placement.position,app::AIG_CourseNode_get_Position(node,NULL));
+            }
+            if(!best || (carried && bestState!=KeyLocation::Carried)
+                || (carried==(bestState==KeyLocation::Carried) && cost<bestCost))
+            {best=&key;bestNode=node;bestCost=cost;bestState=carried?KeyLocation::Carried:KeyLocation::OnGround;}
         }
-        return KeyLocation::NotObserved;
+        if(!best)return KeyLocation::NotObserved;
+        auto item=best->keyItem->fields.m_keyItem;
+        outPos=best->state.placement.position;
+        outLabel="Key "+il2cppi_to_string(item->fields.m_keyName)+"_"+std::to_string(item->fields.m_keyNum);
+        if(outNode)*outNode=bestNode;
+        return bestState;
     }
 
     struct PrepRequirement
