@@ -10,6 +10,7 @@
 #include <cfloat>
 #include <chrono>
 #include <array>
+#include <limits>
 
 namespace ESP
 {
@@ -1569,6 +1570,18 @@ namespace ESP
     }
 
     // Refinement is optional geometry, not authority to discard the global course route.
+    static bool FiniteRoutePoint(const app::Vector3& p)
+    { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
+    static app::Vector3 RouteGap()
+    { const float n=std::numeric_limits<float>::quiet_NaN();return {n,n,n}; }
+    static float WalkPolylineLength(const std::vector<app::Vector3>& points)
+    {
+        float length=0;
+        for(size_t i=1;i<points.size();++i)
+            if(FiniteRoutePoint(points[i-1])&&FiniteRoutePoint(points[i]))length+=Distance3(points[i-1],points[i]);
+        return length;
+    }
+
     static bool RefineWalkPolyline(std::vector<app::Vector3>& points, bool preserveCourseRoute = false)
     {
         if (points.size() < 2) return false;
@@ -1576,16 +1589,27 @@ namespace ESP
         std::vector<app::Vector3> refined{points.front()};
         for (size_t i = 1; i < points.size(); ++i)
         {
+            if (!FiniteRoutePoint(points[i])) { refined.push_back(points[i]);complete=false;continue; }
+            if (!FiniteRoutePoint(refined.back())) {refined.push_back(points[i]);continue;}
             const size_t before = refined.size();
             if (!AppendWalkPath(refined.back(), points[i], refined))
             {
                 refined.resize(before);
                 complete = false;
                 if (!preserveCourseRoute) return false;
+                refined.push_back(RouteGap());
+                refined.push_back(points[i]);
+                continue;
             }
             // NavMesh endpoints may be projected onto the floor. Keep the exact graph anchor/OBJ.
-            if (Distance3(refined.back(), points[i]) > 0.05f)
+            if (FiniteRoutePoint(refined.back()) && Distance3(refined.back(), points[i]) <= 0.2f)
                 refined.push_back(points[i]);
+            else if (Distance3(refined.back(), points[i]) > 0.05f)
+            {
+                refined.push_back(RouteGap());
+                refined.push_back(points[i]);
+            }
+
         }
         points = std::move(refined);
         return complete;
@@ -1637,8 +1661,7 @@ namespace ESP
         prepHasCoarseSegments = false; if (!RefineWalkPolyline(outPoints, true)) prepHasCoarseSegments = true;
         if (outPoints.size() < 2 || Distance3(outPoints.back(), targetPos) > 2.0f) return false;
 
-        for (size_t k = 1; k < outPoints.size(); k++)
-            outLength += Distance3(outPoints[k - 1], outPoints[k]);
+        outLength = WalkPolylineLength(outPoints);
         return true;
     }
 
@@ -1895,18 +1918,22 @@ namespace ESP
                     if(app::AIG_CourseNode_TryGetCourseNode(dimension,position,sample,&node,NULL)&&node)break;
             if(!node) {label="Branch: waiting for target node";return false;}
             std::vector<app::AIG_CourseNode*> chain;std::vector<void*> portals;float cost=0;
-            if(!FindCoursePath(from,node,chain,cost,&portals)) {label="Branch: no planned route";return false;}
+            bool direct=FindCoursePath(from,node,chain,cost,&portals,nullptr,true);
+            if(!direct && !FindCoursePath(from,node,chain,cost,&portals)) {label="Branch: no planned route";return false;}
             std::vector<app::Vector3> next{G::localPlayer->fields._.m_position};
+            bool blocked=false;
             for(size_t i=1;i<chain.size();++i) {
                 app::Vector3 point;
                 if(!FieldBoolOf(portals[i],"m_hasPosition")||!FieldVector3Of(portals[i],"m_position",point))
                     point=app::AIG_CourseNode_get_Position(chain[i],NULL);
-                next.push_back(point);
                 if(!branchRequirement.portal && HasPrepAction(ClassifyPortal(portals[i]))) {
                     branchRequirement=ReadPrepRequirement(portals[i],app::AIG_CourseNode_get_Position(chain[i-1],NULL));
                     branchRequirement.approachNode=chain[i-1];
+                    next.push_back(branchRequirement.approach);blocked=true;break;
                 }
+                next.push_back(point);
             }
+            if(blocked) next.push_back(RouteGap());
             next.push_back(position);
             const bool complete=RefineWalkPolyline(next,true);
             points=std::move(next);label=name+(complete?"":" [course segments: local path unverified]");
@@ -2226,9 +2253,7 @@ namespace ESP
             // Consume only the leading doorway. Never toggle every waypoint on a distance threshold.
             while (points.size() > 2 && Distance3(points[1], playerPos) < 1.0f)
                 points.erase(points.begin() + 1);
-            float length = 0;
-            for (size_t k = 1; k < points.size(); ++k) length += Distance3(points[k-1], points[k]);
-            return length;
+            return WalkPolylineLength(points);
         };
         // One line per change, so a prep route that goes to the wrong place is visible immediately.
         static std::string s_lastPrepLog;

@@ -1559,6 +1559,8 @@ void RenderAimbotESP()
 // Clip navigation segments in homogeneous space before perspective division.
 static bool ProjectNavSegment(const app::Vector3& from, const app::Vector3& to, ImVec2& a, ImVec2& b)
 {
+    if (!std::isfinite(from.x)||!std::isfinite(from.y)||!std::isfinite(from.z)
+        ||!std::isfinite(to.x)||!std::isfinite(to.y)||!std::isfinite(to.z)) return false;
     struct ClipPoint { float x, y, z, w; };
     const auto matrix = G::renderViewMatrix;
     auto transform = [&](const app::Vector3& p) {
