@@ -1266,7 +1266,9 @@ namespace ESP
         const PrepRequirement& r, const std::vector<NavTarget>& targets,
         std::vector<app::Vector3>& points, std::string& label, std::unordered_set<void*>& visiting, int depth = 0)
     {
-        if (!r.portal || depth >= 8 || !visiting.insert(r.portal).second) return false;
+        if (!r.portal) { label="PREP missing portal"; return false; }
+        if (depth >= 8) { label="PREP dependency depth limit"; return false; }
+        if (!visiting.insert(r.portal).second) { label="PREP dependency cycle"; return false; }
         // Each recursive branch releases its portal; sibling CELL candidates may share prerequisites.
         struct Release { std::unordered_set<void*>& set; void* p; ~Release() { set.erase(p); } } release{visiting, r.portal};
         auto routeTo = [&](const app::Vector3& pos, const std::string& name, app::AIG_CourseNode* known) {
@@ -1274,15 +1276,17 @@ namespace ESP
             if (!node)
                 for (float sample : {8.0f,20.0f,40.0f})
                     if (app::AIG_CourseNode_TryGetCourseNode(dimension, pos, sample, &node, NULL) && node) break;
-            if (!node) return false;
+            if (!node) { label="PREP target node unavailable: "+name; return false; }
             std::vector<app::AIG_CourseNode*> chain;
             std::vector<void*> portals;
             float cost = 0;
-            if (!FindCoursePath(from, node, chain, cost, &portals)) return false;
+            if (!FindCoursePath(from,node,chain,cost,&portals,nullptr,true)
+                && !FindCoursePath(from,node,chain,cost,&portals))
+            {label="PREP no planned path: "+name;return false;}
             for (size_t i = 1; i < portals.size(); ++i)
             {
                 const auto state = ClassifyPortal(portals[i]);
-                if (state == DoorRouteState::Unknown) return false;
+                // Unknown metadata is not proof of blockage; keep the planned geometry marked coarse.
                 if (HasPrepAction(state))
                 {
                     const auto approach = app::AIG_CourseNode_get_Position(chain[i-1], NULL);
@@ -1292,24 +1296,48 @@ namespace ESP
                 }
             }
             float length = 0;
-            if (!BuildPrepPath(dimension, from, pos, points, length, node)) return false;
-            label = name; return true;
+            if (!BuildPrepPath(dimension,from,pos,points,length,node)) {
+                points={G::localPlayer->fields._.m_position};
+                for(size_t i=1;i<portals.size();++i) {
+                    app::Vector3 point;
+                    if(!FieldBoolOf(portals[i],"m_hasPosition") || !FieldVector3Of(portals[i],"m_position",point))
+                        point=app::AIG_CourseNode_get_Position(chain[i],NULL);
+                    points.push_back(point);
+                }
+                points.push_back(pos);
+                prepHasCoarseSegments=true;
+            }
+            label = name; return points.size()>=2;
         };
         if (r.key)
         {
             app::Vector3 pos{}; std::string name;
-            const auto state = FindWorldKeyById(r.key, pos, name);
+            app::AIG_CourseNode* keyNode=nullptr;
+            const auto state = FindWorldKeyById(r.key,pos,name,&keyNode);
             if (state == KeyLocation::NotObserved) { label = "Waiting for key data"; return false; }
-            if (state == KeyLocation::OnGround) return routeTo(pos, name, nullptr);
+            if (state == KeyLocation::OnGround) return routeTo(pos,name,keyNode);
             // The key is carried; continue at the exact controller or this side of the door.
         }
         if (r.controller)
         {
-            if (!IsUnityObjectAlive(r.controller)) return false;
+            if (!IsUnityObjectAlive(r.controller)) {label="PREP controller unavailable";return false;}
             auto terminal = reinterpret_cast<app::LG_GenericTerminalItem*>(r.controller->fields.m_terminalItem);
-            if (!terminal || !IsUnityObjectAlive(terminal)) return false;
-            const auto pos = app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminal, NULL);
-            return routeTo(pos, r.key ? "Bulkhead DC (insert key)" : "Bulkhead DC (scan)",
+            if (!terminal || !IsUnityObjectAlive(terminal)) {label="PREP controller locator unavailable";return false;}
+            auto pos=app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminal,NULL);
+            const bool waitingForKey=!r.controller->fields.m_stateReplicator
+                || static_cast<int>(r.controller->fields.m_stateReplicator->fields.m_currentState.status)==2;
+            if(!waitingForKey) {
+                int linkedLayer=-1;
+                auto door=FieldPtrOf(r.portal,"m_door");
+                ForEachDictEntry(r.controller->fields.m_connectedBulkheadDoors,[&](uint8_t* entry){
+                    if(*reinterpret_cast<void**>(entry+16)==door)linkedLayer=entry[8];
+                });
+                auto scan=linkedLayer==0?r.controller->fields.m_mainLayerScanHolder
+                    :linkedLayer==1?r.controller->fields.m_secondaryLayerScanHolder
+                    :linkedLayer==2?r.controller->fields.m_thirdLayerScanHolder:nullptr;
+                if(scan&&IsUnityObjectAlive(scan))pos=app::Transform_get_position(scan,NULL);
+            }
+            return routeTo(pos, waitingForKey ? "Bulkhead DC (insert key)" : "Bulkhead DC (scan)",
                 app::LG_BulkheadDoorController_Core_get_SpawnNode(r.controller, NULL));
         }
         if (r.generator && GeneratorNeedsPower(r.generator))
@@ -2390,8 +2418,13 @@ namespace ESP
             if (!requirement.portal && branchRequirement.portal) {
                 std::unordered_set<void*> visiting;std::vector<app::Vector3> prep;std::string name;
                 prepHasCoarseSegments=false;
-                ResolvePrep(dimension,playerNode,branchRequirement,targets,prep,name,visiting);
+                const bool resolved=ResolvePrep(dimension,playerNode,branchRequirement,targets,prep,name,visiting);
                 prepPoints=std::move(prep);prepLabel="Branch PREP: "+name;
+                static std::string lastBranchPrep;
+                const auto diagnostic=prepLabel+" ok="+std::to_string(resolved)+" points="+std::to_string(prepPoints.size())
+                    +" portal="+std::to_string(reinterpret_cast<uintptr_t>(branchRequirement.portal))
+                    +" controller="+std::to_string(reinterpret_cast<uintptr_t>(branchRequirement.controller))+" key="+std::to_string(branchRequirement.key);
+                if(diagnostic!=lastBranchPrep){lastBranchPrep=diagnostic;il2cppi_log_write(diagnostic);}
             }
             static std::string lastBranchState;
             const auto state=branchLabel+" dc="+std::to_string(reinterpret_cast<uintptr_t>(optionalDC))+" layer="+std::to_string(navBranchLayer);
