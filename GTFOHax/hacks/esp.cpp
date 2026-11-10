@@ -1896,21 +1896,41 @@ namespace ESP
             return door;
         };
         if (active && (!IsUnityObjectAlive(active) || !connectedDoor(active))) active = nullptr;
-        if (!active)
+        // Re-evaluate actual next actions, not proximity to the DC or a permanently sticky controller.
         {
             std::lock_guard<std::mutex> lock(G::worldBulkheadMtx);
-            int bestClass = 3; float bestCost = FLT_MAX;
-            for (auto& dc : worldBulkheadDCs)
+            app::LG_BulkheadDoorController_Core* best=nullptr;
+            int bestClass=3;float bestCost=FLT_MAX;
+            for(auto& dc:worldBulkheadDCs)
             {
-                if (!dc.alive() || !connectedDoor(dc.bulkheadDC)) continue;
-                auto node = app::LG_BulkheadDoorController_Core_get_SpawnNode(dc.bulkheadDC,NULL);
-                if (!node || FieldPtrOf(node,"m_dimension") != FieldPtrOf(from,"m_dimension")) continue;
-                std::vector<app::AIG_CourseNode*> chain; float cost=0; int category=0;
-                if (!FindCoursePath(from,node,chain,cost,nullptr,nullptr,true))
-                { category=1; if(!FindCoursePath(from,node,chain,cost)) continue; }
-                if (category<bestClass || (category==bestClass && cost<bestCost))
-                {active=dc.bulkheadDC;bestClass=category;bestCost=cost;}
+                if(!dc.alive()||!connectedDoor(dc.bulkheadDC)||!dc.bulkheadDC->fields.m_stateReplicator)continue;
+                auto node=app::LG_BulkheadDoorController_Core_get_SpawnNode(dc.bulkheadDC,NULL);
+                if(!node||FieldPtrOf(node,"m_dimension")!=FieldPtrOf(from,"m_dimension"))continue;
+                dc.update();auto position=dc.position;
+                auto state=static_cast<int>(dc.bulkheadDC->fields.m_stateReplicator->fields.m_currentState.status);
+                if(state==2) {
+                    auto interaction=dc.bulkheadDC->fields.m_intUseKeyItem;if(!interaction)continue;
+                    auto keyId=static_cast<uint32_t>(FieldIntOf(interaction,"m_keyItemDatablockId"));
+                    std::string name;
+                    const auto key=FindWorldKeyById(keyId,position,name);
+                    if(key==KeyLocation::NotObserved)continue;
+                    if(key==KeyLocation::OnGround) {
+                        node=nullptr;
+                        for(float radius:{2.0f,4.0f,8.0f})
+                            if(app::AIG_CourseNode_TryGetCourseNode(dimension,position,radius,&node,NULL)&&node)break;
+                        if(!node)continue;
+                    } else position=dc.position;
+                }
+                std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=0;
+                if(!FindCoursePath(from,node,chain,cost,nullptr,nullptr,true))
+                {category=1;if(!FindCoursePath(from,node,chain,cost))continue;}
+                std::vector<app::Vector3> walk{playerPos};
+                if(category==0 && AppendWalkPath(playerPos,position,walk)) cost=WalkPolylineLength(walk);
+                else cost+=Distance3(position,app::AIG_CourseNode_get_Position(node,NULL));
+                if(category<bestClass||(category==bestClass&&cost<bestCost))
+                {best=dc.bulkheadDC;bestClass=category;bestCost=cost;}
             }
+            active=best;
         }
         auto routeTo = [&](const app::Vector3& position, app::AIG_CourseNode* node, const std::string& name) {
             if (!node)
@@ -1954,7 +1974,9 @@ namespace ESP
                 std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=0;
                 if(!FindCoursePath(from,t.node,chain,cost,nullptr,nullptr,true))
                 {category=1;if(!FindCoursePath(from,t.node,chain,cost))continue;}
-                cost+=Distance3(t.position,app::AIG_CourseNode_get_Position(t.node,NULL));
+                std::vector<app::Vector3> walk{playerPos};
+                if(category==0 && AppendWalkPath(playerPos,t.position,walk))cost=WalkPolylineLength(walk);
+                else cost+=Distance3(t.position,app::AIG_CourseNode_get_Position(t.node,NULL));
                 if(category<bestClass||(category==bestClass&&cost<bestCost)){best=&t;bestCost=cost;bestClass=category;}
             }
             if(!best){label="Branch L"+std::to_string(layer)+": waiting for active objective objects";return false;}
