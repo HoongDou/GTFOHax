@@ -8,6 +8,8 @@
 #include <queue>
 #include <unordered_set>
 #include <cfloat>
+#include <chrono>
+#include <array>
 
 namespace ESP
 {
@@ -682,16 +684,21 @@ namespace ESP
     // <CourseNode>k__BackingField, ItemInLevel's m_courseNode, ...) have to be found by walking up.
     static FieldInfo* FieldOf(void* object, const char* fieldName)
     {
-        if (!object)
-            return nullptr;
-        auto klass = il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(object));
-        for (int depth = 0; klass && depth < 12; depth++)
+        if (!object) return nullptr;
+        auto original = il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(object));
+        static std::mutex mutex;
+        static std::unordered_map<Il2CppClass*, std::unordered_map<std::string, FieldInfo*>> cache;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& fields = cache[original];
+        const auto cached = fields.find(fieldName);
+        if (cached != fields.end()) return cached->second;
+        auto klass = original;
+        for (int depth = 0; klass && depth < 12; ++depth, klass = il2cpp_class_get_parent(klass))
         {
             auto field = reinterpret_cast<FieldInfo*>(il2cpp_class_get_field_from_name(klass, fieldName));
-            if (field)
-                return field;
-            klass = il2cpp_class_get_parent(klass);
+            if (field) { fields[fieldName] = field; return field; }
         }
+        fields[fieldName] = nullptr;
         return nullptr;
     }
 
@@ -1262,9 +1269,59 @@ namespace ESP
         return routeTo(r.approach, r.puzzle ? "Door scan" : "Door (key carried)", r.approachNode);
     }
 
+    struct NavWorkMetrics
+    {
+        int localCalls = 0, localHits = 0, localDeferred = 0, searches = 0;
+        double localMs = 0;
+    };
+    static NavWorkMetrics navWork;
+    struct NavigationFrameScope
+    {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        NavigationFrameScope() { navWork = {}; }
+        ~NavigationFrameScope()
+        {
+            const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            static ULONGLONG last = 0;
+            const auto now = GetTickCount64();
+            if (ms >= 8 && now - last >= 2000)
+            {
+                last=now;
+                char line[256];
+                snprintf(line,sizeof(line),"NavPerf: total=%.2fms local=%.2fms calls=%d cached=%d deferred=%d searches=%d fine=%d",
+                    ms,navWork.localMs,navWork.localCalls,navWork.localHits,navWork.localDeferred,navWork.searches,fineNavigationEnabled?1:0);
+                il2cppi_log_write(line);
+            }
+        }
+    };
+
     // Cache a rooted managed path; reuse it only from the game thread.
     static bool AppendWalkPath(const app::Vector3& from, const app::Vector3& to, std::vector<app::Vector3>& points)
     {
+        struct Entry { app::Vector3 from, to; std::vector<app::Vector3> corners; bool ok; ULONGLONG stamp; void* player; };
+        static std::vector<Entry> cache;
+        const auto now = GetTickCount64();
+        auto exact=[](const app::Vector3& a,const app::Vector3& b) { return a.x==b.x && a.y==b.y && a.z==b.z; };
+        for (const auto& entry:cache)
+            if (entry.player==G::localPlayer && now-entry.stamp<500 && exact(entry.from,from) && exact(entry.to,to))
+            {
+                ++navWork.localHits;
+                if (entry.ok) for (const auto& point:entry.corners)
+                    if (points.empty() || Distance3(points.back(),point)>0.05f) points.push_back(point);
+                return entry.ok;
+            }
+        if (navWork.localCalls>=6 || navWork.localMs>=2.0)
+        { ++navWork.localDeferred; return false; }
+        ++navWork.localCalls;
+        const auto started=std::chrono::steady_clock::now();
+        struct LocalTimer { std::chrono::steady_clock::time_point start; ~LocalTimer() {
+            navWork.localMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        } } timer{started};
+        const auto remember=[&](bool ok,const std::vector<app::Vector3>& corners) {
+            if(cache.size()>=512) cache.erase(cache.begin());
+            cache.push_back({from,to,corners,ok,now,G::localPlayer});
+            return ok;
+        };
         using NewObject = Il2CppObject* (*)(Il2CppClass*);
         using NewHandle = uint32_t (*)(Il2CppObject*, bool);
         using GetHandle = Il2CppObject* (*)(uint32_t);
@@ -1287,16 +1344,18 @@ namespace ESP
         auto path = reinterpret_cast<app::NavMeshPath*>(target(handle));
         app::NavMeshHit start{}, goal{};
         if (!path || !app::NavMesh_SamplePosition(from, &start, 1.5f, -1, NULL)
-            || !app::NavMesh_SamplePosition(to, &goal, 1.5f, -1, NULL)) return false;
-        if (fabsf(start.m_Position.y - from.y) > 1.25f || fabsf(goal.m_Position.y - to.y) > 1.25f) return false;
+            || !app::NavMesh_SamplePosition(to, &goal, 1.5f, -1, NULL)) return remember(false,{});
+        if (fabsf(start.m_Position.y - from.y) > 1.25f || fabsf(goal.m_Position.y - to.y) > 1.25f) return remember(false,{});
         if (!app::NavMesh_CalculatePath(start.m_Position, goal.m_Position, -1, path, NULL)
-            || static_cast<int>(app::NavMeshPath_get_status(path, NULL)) != 0) return false;
+            || static_cast<int>(app::NavMeshPath_get_status(path, NULL)) != 0) return remember(false,{});
         auto corners = app::NavMeshPath_get_corners(path, NULL);
         if (!corners || corners->max_length < 2 || corners->max_length > 4096) return false;
         for (size_t i = 0; i < corners->max_length; ++i)
             if (points.empty() || Distance3(points.back(), corners->vector[i]) > 0.05f)
                 points.push_back(corners->vector[i]);
-        return true;
+        std::vector<app::Vector3> saved;
+        for(size_t i=0;i<corners->max_length;++i) saved.push_back(corners->vector[i]);
+        return remember(true,saved);
     }
 
     struct FineRuntime
@@ -1818,6 +1877,7 @@ namespace ESP
     {
         if (!G::navAssistantEnabled || !G::localPlayer)
             return;
+        NavigationFrameScope frameScope;
         UpdateFineSnapshot();
         const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
         const auto playerPos = G::localPlayer->fields._.m_position;
@@ -1844,6 +1904,7 @@ namespace ESP
         static PrepRequirement requirement;
         static ULONGLONG prepPoll = 0;
         static ULONGLONG prepFingerprint = 0;
+        static ULONGLONG prepAttempt = 0;
         static app::LG_BulkheadDoorController_Core* optionalDC = nullptr;
         static ULONGLONG optionalPoll = 0;
         const bool dimensionChanged = dimension != lastDimension || owner != G::localPlayer
@@ -1879,8 +1940,8 @@ namespace ESP
         const bool manualChanged = previousManualTarget != navManualTarget
             || previousFineEnabled != fineNavigationEnabled;
         const bool rebuild = dimensionChanged || manualChanged || powered || carryChanged || now - stamp >= interval
-            || (invalid && now - retryStamp >= 100);
-        if (dimensionChanged || (invalid && playerNode))
+            || (invalid && now - retryStamp >= (std::max)(interval, static_cast<ULONGLONG>(500)));
+        if (dimensionChanged || (invalid && playerNode && rebuild))
         {
             needed = nullptr; requirement = {};
             mainPoints.clear(); prepPoints.clear();
@@ -2018,10 +2079,12 @@ namespace ESP
                 app::Vector3 pos{}; std::string name;
                 fingerprint ^= static_cast<ULONGLONG>(FindWorldKeyById(requirement.key, pos, name)) << 4;
             }
-            if (requirement.portal && (rebuild || prepPoints.empty() || fingerprint != prepFingerprint))
+            if (requirement.portal && (rebuild || fingerprint != prepFingerprint
+                || (prepPoints.empty() && now - prepAttempt >= 1000)))
             {
                 std::unordered_set<void*> visiting;
                 std::vector<app::Vector3> next; std::string label;
+                prepAttempt = now;
                 prepHasCoarseSegments = false;
                 ResolvePrep(dimension, playerNode, requirement, targets, next, label, visiting);
                 if (prepHasCoarseSegments && !next.empty()) label += " [course segments: local path unverified]";
