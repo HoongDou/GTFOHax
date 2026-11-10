@@ -1394,6 +1394,7 @@ namespace ESP
         }
         f.ready=f.edgeNode>=f.objects.size() && !f.graph.empty() && !f.incomplete;
         std::lock_guard<std::mutex> lock(G::navMtx);
+        if (f.ready && fineNavigationStatus.find("Fine route verified:")==0) return;
         fineNavigationStatus=(f.ready?"Ready (validated subset) ":f.incomplete?"Capped / incomplete ":"Building ")
             +std::to_string(f.graph.size())+" nodes, "+std::to_string(f.edgeNode)+" processed";
     }
@@ -1407,7 +1408,8 @@ namespace ESP
         for(auto& vertex:graph)
             for(auto& edge:vertex.edges)
                 if(edge.gate) {
-                    auto portal=f.portalByGate[reinterpret_cast<void*>(edge.gate)];
+                    const auto entry=f.portalByGate.find(reinterpret_cast<void*>(edge.gate));
+                    auto portal=entry==f.portalByGate.end()?nullptr:entry->second;
                     if(ClassifyPortal(portal)!=DoorRouteState::Passable) edge.cost=INFINITY;
                     else edge.cost+=PortalExtraCost(portal);
                 }
@@ -1436,12 +1438,20 @@ namespace ESP
         attach(start,from,true);attach(end,goal,false);
         auto astar=FineNav::Search(graph,start,end,true);
         auto oracle=FineNav::Search(graph,start,end,false);
-        if(!FineNav::Equivalent(astar,oracle) || !astar.found) return false;
+        if(!FineNav::Equivalent(astar,oracle) || !astar.found) {
+            std::lock_guard<std::mutex> lock(G::navMtx);
+            fineNavigationStatus="No verified fine route; using course navigation";
+            return false;
+        }
         std::vector<app::Vector3> result{startPos};
         for(size_t i=0;i<astar.edges.size();++i)
             for(const auto& corner:graph[astar.vertices[i]].edges[astar.edges[i]].corners)
                 if(Distance3(result.back(),WorldPoint(corner))>0.05f) result.push_back(WorldPoint(corner));
-        points=std::move(result);return points.size()>=2;
+        points=std::move(result);
+        { std::lock_guard<std::mutex> lock(G::navMtx);
+          fineNavigationStatus="Fine route verified: cost="+std::to_string(astar.cost)
+            +", A* expanded="+std::to_string(astar.expanded)+", Dijkstra="+std::to_string(oracle.expanded); }
+        return points.size()>=2;
     }
 
     static void RefineWalkPolyline(std::vector<app::Vector3>& points)
@@ -1795,6 +1805,7 @@ namespace ESP
         static ULONGLONG retryStamp = 0;
         static bool previousCarry = false;
         static uintptr_t previousManualTarget = 0;
+        static bool previousFineEnabled = false;
         static int selectedLayer = -1;
         static app::eDimensionIndex__Enum lastDimension = dimension;
         static std::string mainLabel, prepLabel;
@@ -1840,7 +1851,8 @@ namespace ESP
         bool teamCarry = false;
         for (const auto& t : targets) if (t.isCell && t.held && !t.solved) teamCarry = true;
         const bool carryChanged = teamCarry != previousCarry;
-        const bool manualChanged = previousManualTarget != navManualTarget;
+        const bool manualChanged = previousManualTarget != navManualTarget
+            || previousFineEnabled != fineNavigationEnabled;
         const bool rebuild = dimensionChanged || manualChanged || powered || carryChanged || now - stamp >= interval
             || (invalid && now - retryStamp >= 100);
         if (dimensionChanged || (invalid && playerNode))
@@ -1857,6 +1869,7 @@ namespace ESP
             retryStamp = now;
             previousCarry = teamCarry;
             previousManualTarget = navManualTarget;
+            previousFineEnabled = fineNavigationEnabled;
             lastDimension = dimension;
 
             bool mainPower = false;
