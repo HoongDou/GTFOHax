@@ -17,6 +17,7 @@ namespace ESP
     enum class RouteSearchResult { Found, NoPath, Unknown };
     static DoorRouteState ClassifyPortal(void* portal);
     static bool HasPrepAction(DoorRouteState state) { return state == DoorRouteState::Prerequisite || state == DoorRouteState::Scan; }
+    static std::string PortalAlarmInfo(void* portal);
     static bool prepHasCoarseSegments = false;
     static app::AIG_CourseNode* PlayerCourseNode();   // defined with the field helpers below
     static int32_t ListSizeOf(void* list);
@@ -1012,8 +1013,19 @@ namespace ESP
         const int glueStatus = DoorStatusOf(portal, glueBreakable);
         if (glueStatus == 12 || glueStatus == 13 || glueStatus == 14) return 10.0f;
         // Scan doors remain routable but are not physically open.
-        if (ClassifyPortal(portal) == DoorRouteState::Passable)
+        const auto state = ClassifyPortal(portal);
+        if (state == DoorRouteState::Passable)
             return 0.0f;
+        // Alarm-triggering scan doors get a significant penalty to prefer safer routes
+        if (state == DoorRouteState::Scan) {
+            const auto alarmInfo = PortalAlarmInfo(portal);
+            if (!alarmInfo.empty()) {
+                // Persistent alarm is much worse than regular alarm scan
+                return alarmInfo.find("Persistent") == 0 ? 35.0f : 20.0f;
+            }
+            // Non-alarm scan doors are low cost (just the scan time)
+            return 3.0f;
+        }
         bool breakable = true;
         const int status = DoorStatusOf(portal, breakable);
         if (status < 0 || DoorStatusIsPassable(status))
@@ -1024,6 +1036,23 @@ namespace ESP
             return 15.0f;
         return breakable ? 6.0f : 15.0f;              // shove it / unlock it
     }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
     static bool FieldVector3Of(void* object, const char* fieldName, app::Vector3& out)
     {
@@ -1596,7 +1625,7 @@ namespace ESP
                 outPoints.push_back(app::AIG_CourseNode_get_Position(chain[k], NULL));
         }
         outPoints.push_back(targetPos);
-        if (!RefineWalkPolyline(outPoints, true)) prepHasCoarseSegments = true;
+        prepHasCoarseSegments = false; if (!RefineWalkPolyline(outPoints, true)) prepHasCoarseSegments = true;
         if (outPoints.size() < 2 || Distance3(outPoints.back(), targetPos) > 2.0f) return false;
 
         for (size_t k = 1; k < outPoints.size(); k++)
@@ -2057,7 +2086,14 @@ namespace ESP
                     const bool sameGeometry = !changed && !manualChanged && geometryPlayerNode == playerNode
                         && geometryPortals == portals && Distance3(geometryTarget,chosen->position)<0.05f
                         && now-geometryStamp<1000 && mainPoints.size()>=2;
-                    if (sameGeometry) next=mainPoints;
+                    // Anti-flicker: if player moved to adjacent node but still near the path start, keep geometry
+                    const bool nearPathStart = mainPoints.size() >= 2 && Distance3(mainPoints[0], playerPos) < 2.5f;
+                    const bool stableGeometry = sameGeometry || (nearPathStart && !changed && !manualChanged 
+                        && geometryPortals == portals && Distance3(geometryTarget,chosen->position)<0.05f 
+                        && now-geometryStamp<1000);
+
+
+                    if (stableGeometry) next=mainPoints;
                     else {
                         coarseSegments = false;
                         if (!fineNavigationEnabled || !FindFineRoute(playerNode,targetNode,playerPos,chosen->position,next))
