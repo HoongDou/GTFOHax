@@ -1354,7 +1354,7 @@ namespace ESP
                     if (points.empty() || Distance3(points.back(),point)>0.05f) points.push_back(point);
                 return entry.ok;
             }
-        if (navWork.localCalls>=6 || navWork.localMs>=2.0)
+        if (navWork.localCalls>=10 || navWork.localMs>=3.0)
         { ++navWork.localDeferred; return false; }
         ++navWork.localCalls;
         const auto started=std::chrono::steady_clock::now();
@@ -1387,11 +1387,28 @@ namespace ESP
         }
         auto path = reinterpret_cast<app::NavMeshPath*>(target(handle));
         app::NavMeshHit start{}, goal{};
-        if (!path || !app::NavMesh_SamplePosition(from, &start, 1.5f, -1, NULL)
-            || !app::NavMesh_SamplePosition(to, &goal, 1.5f, -1, NULL)) return remember(false,{});
-        if (fabsf(start.m_Position.y - from.y) > 1.25f || fabsf(goal.m_Position.y - to.y) > 1.25f) return remember(false,{});
-        if (!app::NavMesh_CalculatePath(start.m_Position, goal.m_Position, -1, path, NULL)
-            || static_cast<int>(app::NavMeshPath_get_status(path, NULL)) != 0) return remember(false,{});
+        auto sampleFloor = [&](const app::Vector3& position, app::NavMeshHit& hit) {
+            if(app::NavMesh_SamplePosition(position,&hit,1.5f,-1,NULL)
+                && fabsf(hit.m_Position.y-position.y)<=1.25f)return true;
+            auto lower=position;lower.y-=1.0f;
+            return app::NavMesh_SamplePosition(lower,&hit,1.5f,-1,NULL)
+                && hit.m_Position.y<=position.y+0.25f && position.y-hit.m_Position.y<=2.0f;
+        };
+        bool sampled=path && sampleFloor(from,start) && sampleFloor(to,goal);
+        bool complete=sampled && app::NavMesh_CalculatePath(start.m_Position,goal.m_Position,-1,path,NULL)
+            && static_cast<int>(app::NavMeshPath_get_status(path,NULL))==0;
+        if(!complete)
+        {
+            static ULONGLONG lastFailure=0;
+            if(G::espDiagnostic && now-lastFailure>2000) {
+                lastFailure=now;char line[256];
+                snprintf(line,sizeof(line),"NavLocalFail: sample=%d status=%d from=%.1f,%.1f,%.1f to=%.1f,%.1f,%.1f calls=%d",
+                    sampled?1:0,sampled?static_cast<int>(app::NavMeshPath_get_status(path,NULL)):-1,
+                    from.x,from.y,from.z,to.x,to.y,to.z,navWork.localCalls);
+                il2cppi_log_write(line);
+            }
+            return remember(false,{});
+        }
         auto corners = app::NavMeshPath_get_corners(path, NULL);
         if (!corners || corners->max_length < 2 || corners->max_length > 4096) return false;
         for (size_t i = 0; i < corners->max_length; ++i)
@@ -1587,6 +1604,13 @@ namespace ESP
     static bool RefineWalkPolyline(std::vector<app::Vector3>& points, bool preserveCourseRoute = false)
     {
         if (points.size() < 2) return false;
+        // Prefer one complete walking corridor: intermediate room/portal centres may sit across a wall.
+        std::vector<app::Vector3> whole{points.front()};
+        if(FiniteRoutePoint(points.back()) && AppendWalkPath(points.front(),points.back(),whole))
+        {
+            if(Distance3(whole.back(),points.back())>0.05f)whole.push_back(points.back());
+            points=std::move(whole);return true;
+        }
         bool complete = true;
         std::vector<app::Vector3> refined{points.front()};
         for (size_t i = 1; i < points.size(); ++i)
