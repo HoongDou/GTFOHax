@@ -2196,7 +2196,7 @@ namespace ESP
                 prepPoints = std::move(next); prepLabel = label;
                 prepFingerprint = fingerprint;
             }
-            else if (!requirement.portal && !optionalDC) { prepPoints.clear(); prepLabel.clear(); }
+            else if (!requirement.portal && !branchRequirement.portal) { prepPoints.clear(); prepLabel.clear(); }
         }
         if (previousBranchLayer != navBranchLayer)
         {previousBranchLayer=navBranchLayer;optionalDC=nullptr;optionalPoll=0;branchPoints.clear();branchRequirement={};}
