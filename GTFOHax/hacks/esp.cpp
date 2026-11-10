@@ -815,7 +815,7 @@ namespace ESP
     static bool FindCoursePath(app::AIG_CourseNode* from, app::AIG_CourseNode* to,
                                std::vector<app::AIG_CourseNode*>& outChain, float& outLength,
                                std::vector<void*>* outPortals = nullptr,
-                               int* outVisited = nullptr, bool reachableOnly = false, RouteSearchResult* result = nullptr)
+                               int* outVisited = nullptr, bool reachableOnly = false, RouteSearchResult* result = nullptr, bool excludeLockedBulkhead = false)
     {
         ++navSearches;
         if (result) *result = RouteSearchResult::Unknown;
@@ -867,6 +867,8 @@ namespace ESP
                 if (other == node || (nodeA != node && nodeB != node))
                     continue;
 
+                bool gateBreakable=false;
+                if(excludeLockedBulkhead && DoorStatusOf(portal,gateBreakable)==15) continue;
                 const auto state = ClassifyPortal(portal);
                 if (state == DoorRouteState::Unknown) unknownEdge = true;
                 if (state == DoorRouteState::Blocked
@@ -1921,8 +1923,7 @@ namespace ESP
                     } else position=dc.position;
                 }
                 std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=0;
-                if(!FindCoursePath(from,node,chain,cost,nullptr,nullptr,true))
-                {category=1;if(!FindCoursePath(from,node,chain,cost))continue;}
+                if(!FindCoursePath(from,node,chain,cost,nullptr,nullptr,false,nullptr,true))continue;
                 std::vector<app::Vector3> walk{playerPos};
                 if(category==0 && AppendWalkPath(playerPos,position,walk)) cost=WalkPolylineLength(walk);
                 else cost+=Distance3(position,app::AIG_CourseNode_get_Position(node,NULL));
@@ -1937,10 +1938,9 @@ namespace ESP
                     if(app::AIG_CourseNode_TryGetCourseNode(dimension,position,sample,&node,NULL)&&node)break;
             if(!node) {label="Branch: waiting for target node";return false;}
             std::vector<app::AIG_CourseNode*> chain;std::vector<void*> portals;float cost=0;
-            bool direct=FindCoursePath(from,node,chain,cost,&portals,nullptr,true);
-            if(!direct && !FindCoursePath(from,node,chain,cost,&portals)) {label="Branch: no planned route";return false;}
+            if(!FindCoursePath(from,node,chain,cost,&portals,nullptr,false,nullptr,true)) {label="Branch: no planned route";return false;}
             std::vector<app::Vector3> next{G::localPlayer->fields._.m_position};
-            bool blocked=false;
+            
             for(size_t i=1;i<chain.size();++i) {
                 app::Vector3 point;
                 if(!FieldBoolOf(portals[i],"m_hasPosition")||!FieldVector3Of(portals[i],"m_position",point))
@@ -1948,11 +1948,10 @@ namespace ESP
                 if(!branchRequirement.portal && HasPrepAction(ClassifyPortal(portals[i]))) {
                     branchRequirement=ReadPrepRequirement(portals[i],app::AIG_CourseNode_get_Position(chain[i-1],NULL));
                     branchRequirement.approachNode=chain[i-1];
-                    next.push_back(branchRequirement.approach);blocked=true;break;
+
                 }
                 next.push_back(point);
             }
-            if(blocked) next.push_back(RouteGap());
             next.push_back(position);
             const bool complete=RefineWalkPolyline(next,true);
             points=std::move(next);label=name+(complete?"":" [course segments: local path unverified]");
@@ -1966,13 +1965,19 @@ namespace ESP
             && (doorStatus==9||doorStatus==10||doorStatus==11||doorStatus==16);
         if (open)
         {
+            static app::LG_SecurityDoor* visitedDoor=nullptr;
+            if(visitedDoor!=door && door->fields.m_bioScanAlign) {
+                const auto doorPos=app::Transform_get_position(door->fields.m_bioScanAlign,NULL);
+                if(Distance3(playerPos,doorPos)>3.0f)
+                    return routeTo(doorPos,nullptr,"Branch: unlocked Bulkhead door");
+                visitedDoor=door;
+            }
             const NavTarget* best=nullptr;float bestCost=FLT_MAX;int bestClass=3;
             for(const auto& t:targets) {
                 if(t.layer!=layer||t.solved||t.held||!t.node||(!t.mainObjective&&!t.generatorTarget))continue;
                 if(t.chain!=app::WardenObjectiveManager_GetCurrentChainIndex(static_cast<app::LG_LayerType__Enum>(layer),NULL))continue;
                 std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=0;
-                if(!FindCoursePath(from,t.node,chain,cost,nullptr,nullptr,true))
-                {category=1;if(!FindCoursePath(from,t.node,chain,cost))continue;}
+                if(!FindCoursePath(from,t.node,chain,cost,nullptr,nullptr,false,nullptr,true))continue;
                 std::vector<app::Vector3> walk{playerPos};
                 if(category==0 && AppendWalkPath(playerPos,t.position,walk))cost=WalkPolylineLength(walk);
                 else cost+=Distance3(t.position,app::AIG_CourseNode_get_Position(t.node,NULL));
