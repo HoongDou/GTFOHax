@@ -1,0 +1,20 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const base=new URL('../../GTFOHax/',import.meta.url);
+const esp=fs.readFileSync(new URL('hacks/esp.cpp',base),'utf8').replaceAll('\r','');
+const menu=fs.readFileSync(new URL('menu.cpp',base),'utf8').replaceAll('\r','');
+const a=menu.indexOf('void RenderNavPath()'),b=menu.indexOf('// Objective assistant HUD',a);
+const render=menu.slice(a,b);
+assert(render.includes('points.size() < 2 && prepPoints.size() < 2 && bulkheadPoints.size() < 2'));
+const cyan=render.indexOf('if (!points.empty() && Math::WorldToScreen(points.back(), endScreen))');
+const purple=render.indexOf('if (!bulkheadLabel.empty() && bulkheadPoints.size() >= 2)');
+let depth=0;let cyanDepth=-1;let purpleDepth=-1;
+for(let i=0;i<render.length;i++){if(i===cyan)cyanDepth=depth;if(i===purple)purpleDepth=depth;if(render[i]==='{')depth++;if(render[i]==='}')depth--;}
+assert.equal(cyanDepth,purpleDepth);assert.equal(depth,0);
+const resolver=esp.slice(esp.indexOf('    static bool ResolveNearbyBulkhead('),esp.indexOf('    void UpdateNavPath()'));
+assert(!resolver.includes('nearest = 12.0f'));assert(!resolver.includes('navSelectedLayer'));
+for(const text of ['entry[8] == layer','KeyLocation::OnGround','KeyLocation::NotObserved','Bulkhead DC (key carried)','GetCurrentChainIndex','Branch: Bulkhead scan L','branchRequirement=ReadPrepRequirement'])assert(resolver.includes(text),text);
+const publish=esp.indexOf('bulkheadPathPoints=branchPoints;');
+const lock=esp.lastIndexOf('std::lock_guard<std::mutex> lock(G::navMtx);',publish);
+assert(lock>esp.indexOf('    void UpdateNavPath()'));
+console.log('PASS: purple rendering independent, standalone branch layer, full stage anchors, active chain filter and synchronized publication. Static source checks only.');
