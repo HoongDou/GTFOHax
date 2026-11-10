@@ -1609,7 +1609,18 @@ void RenderNavPath()
         prepLabel = ESP::navPrepPathLabel;
         prepLength = ESP::navPrepPathLength;
     }
-    if (points.size() < 2 && prepPoints.size() < 2)
+    // Tertiary route: optional bulkhead sideline path (purple)
+    std::vector<app::Vector3> bulkheadPoints;
+    std::string bulkheadLabel;
+    float bulkheadLength = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(G::navMtx);
+        bulkheadPoints = ESP::bulkheadPathPoints;
+        bulkheadLabel = ESP::bulkheadPathLabel;
+        bulkheadLength = ESP::bulkheadPathLength;
+    }
+
+    if (points.size() < 2 && prepPoints.size() < 2 && bulkheadPoints.size() < 2)
         return;
 
     // Search follows Nav refresh; the first point follows the player every frame -
@@ -1670,15 +1681,6 @@ void RenderNavPath()
             ImGui::PopFont();
         }
 
-    // Tertiary route: optional bulkhead sideline path (purple)
-    std::vector<app::Vector3> bulkheadPoints;
-    std::string bulkheadLabel;
-    float bulkheadLength = 0.0f;
-    {
-        std::lock_guard<std::mutex> lock(G::navMtx);
-        bulkheadPoints = ESP::bulkheadPathPoints;
-        bulkheadLabel = ESP::bulkheadPathLabel;
-        bulkheadLength = ESP::bulkheadPathLength;
     }
 
     if (!bulkheadLabel.empty() && bulkheadPoints.size() >= 2)
@@ -1705,7 +1707,6 @@ void RenderNavPath()
                 bulkheadLabel + "  " + std::to_string(static_cast<int>(bulkheadLength)) + "m", true, false);
             ImGui::PopFont();
         }
-    }
     }
 }
 
