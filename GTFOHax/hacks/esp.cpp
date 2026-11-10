@@ -31,7 +31,7 @@ namespace ESP
     static void ReadDoorLockRequirement(void* portal, uint32_t& keyId, uint32_t& bulkheadKeyId, bool& puzzle,
                                       app::LG_BulkheadDoorController_Core** bulkheadOut);
     enum class KeyLocation { NotObserved, OnGround, Carried };
-    static KeyLocation FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel);
+    static KeyLocation FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel, app::AIG_CourseNode** outNode = nullptr);
     static int DoorStatusOf(void* portal, bool& breakable);
     static bool GeneratorNeedsPower(app::LG_PowerGenerator_Core* generator);
     static bool BuildPrepPath(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* fromNode,
@@ -1193,8 +1193,9 @@ namespace ESP
 
     // Finds the world key item that opens this door. Returns false when no such key is lying around
     // (already taken, or not spawned yet) - the caller then points at the door itself instead.
-    static KeyLocation FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel)
+    static KeyLocation FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel, app::AIG_CourseNode** outNode)
     {
+        if(outNode)*outNode=nullptr;
         if (!dataBlockId) return KeyLocation::NotObserved;
         std::lock_guard<std::mutex> lock(G::worldKeyMtx);
         for (auto& key : worldKeys)
@@ -1206,6 +1207,7 @@ namespace ESP
             outLabel = "Key " + il2cppi_to_string(keyItem->fields.m_keyName)
                 + "_" + std::to_string(keyItem->fields.m_keyNum);
             outPos = key.state.placement.position;
+            if(outNode)*outNode=app::KeyItemPickup_Core_get_SpawnNode(key.keyItem,NULL);
             if (static_cast<int>(key.state.status) == 1)
                 return KeyLocation::Carried;
             return KeyLocation::OnGround;
@@ -1926,28 +1928,39 @@ namespace ESP
             std::lock_guard<std::mutex> lock(G::worldBulkheadMtx);
             app::LG_BulkheadDoorController_Core* best=nullptr;
             int bestClass=3;float bestCost=FLT_MAX;
+            int seen=0,connected=0,keyMissing=0,nodeMissing=0,noRoute=0;
+            std::string rejected;
             for(auto& dc:worldBulkheadDCs)
             {
+                ++seen;
                 if(!dc.alive()||!connectedDoor(dc.bulkheadDC)||!dc.bulkheadDC->fields.m_stateReplicator)continue;
+                ++connected;
                 auto node=app::LG_BulkheadDoorController_Core_get_SpawnNode(dc.bulkheadDC,NULL);
-                if(!node||FieldPtrOf(node,"m_dimension")!=FieldPtrOf(from,"m_dimension"))continue;
+                // A DC may be beyond a locked Bulkhead while its key is already reachable.
+                // Resolve the next action before testing its dimension and path.
                 dc.update();auto position=dc.position;
                 auto state=static_cast<int>(dc.bulkheadDC->fields.m_stateReplicator->fields.m_currentState.status);
                 if(state==2) {
                     auto interaction=dc.bulkheadDC->fields.m_intUseKeyItem;if(!interaction)continue;
                     auto keyId=static_cast<uint32_t>(FieldIntOf(interaction,"m_keyItemDatablockId"));
                     std::string name;
-                    const auto key=FindWorldKeyById(keyId,position,name);
-                    if(key==KeyLocation::NotObserved)continue;
+                    app::AIG_CourseNode* keyNode=nullptr;
+                    const auto key=FindWorldKeyById(keyId,position,name,&keyNode);
+                    rejected += " [dc="+std::to_string(reinterpret_cast<uintptr_t>(dc.bulkheadDC))+" keyId="+std::to_string(keyId)+" "+name+"]";
+                    if(key==KeyLocation::NotObserved){++keyMissing;continue;}
                     if(key==KeyLocation::OnGround) {
-                        node=nullptr;
+                        node=keyNode;
                         for(float radius:{2.0f,4.0f,8.0f})
+                        {
+                            if(node)break;
                             if(app::AIG_CourseNode_TryGetCourseNode(dimension,position,radius,&node,NULL)&&node)break;
-                        if(!node)continue;
+                        }
+                        if(!node){++nodeMissing;continue;}
                     } else position=dc.position;
                 }
+                if(!node || FieldPtrOf(node,"m_dimension")!=FieldPtrOf(from,"m_dimension")){++nodeMissing;continue;}
                 std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=0;
-                if(!FindCoursePath(from,node,chain,cost,nullptr,nullptr,false,nullptr,true))continue;
+                if(!FindCoursePath(from,node,chain,cost,nullptr,nullptr,false,nullptr,true)){++noRoute;continue;}
                 std::vector<app::Vector3> walk{playerPos};
                 if(category==0 && AppendWalkPath(playerPos,position,walk)) cost=WalkPolylineLength(walk);
                 else cost+=Distance3(position,app::AIG_CourseNode_get_Position(node,NULL));
@@ -1955,6 +1968,12 @@ namespace ESP
                 {best=dc.bulkheadDC;bestClass=category;bestCost=cost;}
             }
             active=best;
+            static ULONGLONG lastDiagnostic=0;
+            if(!best && GetTickCount64()-lastDiagnostic>5000){
+                lastDiagnostic=GetTickCount64();
+                il2cppi_log_write("BranchReject: seen="+std::to_string(seen)+" linked="+std::to_string(connected)
+                    +" keyMissing="+std::to_string(keyMissing)+" nodeMissing="+std::to_string(nodeMissing)+" routeBlocked="+std::to_string(noRoute)+rejected);
+            }
         }
         auto routeTo = [&](const app::Vector3& position, app::AIG_CourseNode* node, const std::string& name) {
             if (!node)
@@ -1981,7 +2000,7 @@ namespace ESP
             points=std::move(next);label=name+(complete?"":" [course segments: local path unverified]");
             return points.size()>=2;
         };
-        if (!active) {label="Branch: no controller connected to L"+std::to_string(layer);return false;}
+        if (!active) {label="Branch: no eligible next action for L"+std::to_string(layer);return false;}
         auto door=connectedDoor(active);
         if(!door||!IsUnityObjectAlive(door)) return false;
         uint8_t doorStatus=0;
@@ -2017,9 +2036,10 @@ namespace ESP
             auto interaction=active->fields.m_intUseKeyItem;if(!interaction)return false;
             const auto id=static_cast<uint32_t>(FieldIntOf(interaction,"m_keyItemDatablockId"));
             app::Vector3 position{};std::string name;
-            const auto key=FindWorldKeyById(id,position,name);
+            app::AIG_CourseNode* keyNode=nullptr;
+            const auto key=FindWorldKeyById(id,position,name,&keyNode);
             if(key==KeyLocation::NotObserved){label="Branch: waiting for bulkhead key data";return false;}
-            if(key==KeyLocation::OnGround)return routeTo(position,nullptr,"Branch: "+name);
+            if(key==KeyLocation::OnGround)return routeTo(position,keyNode,"Branch: "+name);
             auto terminal=reinterpret_cast<app::LG_GenericTerminalItem*>(active->fields.m_terminalItem);
             if(!terminal||!IsUnityObjectAlive(terminal))return false;
             position=app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminal,NULL);
