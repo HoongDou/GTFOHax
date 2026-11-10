@@ -1357,7 +1357,12 @@ namespace ESP
                 return entry.ok;
             }
         if (navWork.localCalls>=10 || navWork.localMs>=3.0)
-        { ++navWork.localDeferred; return false; }
+        {
+            ++navWork.localDeferred;
+            static ULONGLONG lastBudgetLog=0;
+            if(now-lastBudgetLog>5000){lastBudgetLog=now;il2cppi_log_write("NavLocalDeferred: budget before local corner query");}
+            return false;
+        }
         ++navWork.localCalls;
         const auto started=std::chrono::steady_clock::now();
         struct LocalTimer { std::chrono::steady_clock::time_point start; ~LocalTimer() {
@@ -1368,6 +1373,11 @@ namespace ESP
             cache.push_back({from,to,corners,ok,now,G::localPlayer});
             return ok;
         };
+        auto unavailable=[&](const char* stage) {
+            static ULONGLONG last=0;
+            if(now-last>5000){last=now;il2cppi_log_write(std::string("NavLocalUnavailable: ")+stage);}
+            return false;
+        };
         using NewObject = Il2CppObject* (*)(Il2CppClass*);
         using NewHandle = uint32_t (*)(Il2CppObject*, bool);
         using GetHandle = Il2CppObject* (*)(uint32_t);
@@ -1376,14 +1386,14 @@ namespace ESP
         static auto root = reinterpret_cast<NewHandle>(GetProcAddress(module, "il2cpp_gchandle_new"));
         static auto target = reinterpret_cast<GetHandle>(GetProcAddress(module, "il2cpp_gchandle_get_target"));
         static uint32_t handle = 0;
-        if (!allocate || !root || !target) return false;
+        if (!allocate || !root || !target) return unavailable("il2cpp exports missing");
         if (!handle)
         {
             std::string log;
             auto klass = FindGameClass("NavMeshPath", log);
-            if (!klass) return false;
+            if (!klass) return unavailable("UnityEngine.AI.NavMeshPath type missing");
             auto object = allocate(klass);
-            if (!object) return false;
+            if (!object) return unavailable("path allocation failed");
             app::NavMeshPath__ctor(reinterpret_cast<app::NavMeshPath*>(object), NULL);
             handle = root(object, false);
         }
@@ -1402,7 +1412,7 @@ namespace ESP
         if(!complete)
         {
             static ULONGLONG lastFailure=0;
-            if(G::espDiagnostic && now-lastFailure>2000) {
+            if(now-lastFailure>2000) {
                 lastFailure=now;char line[256];
                 snprintf(line,sizeof(line),"NavLocalFail: sample=%d status=%d from=%.1f,%.1f,%.1f to=%.1f,%.1f,%.1f calls=%d",
                     sampled?1:0,sampled?static_cast<int>(app::NavMeshPath_get_status(path,NULL)):-1,
@@ -2077,10 +2087,12 @@ namespace ESP
         static int doors = 0, locked = 0;
         static std::string alarmInfo;
         static bool coarseSegments = false;
+        static ULONGLONG lastRouteDiagnostic=0;
         static std::vector<void*> geometryPortals;
         static app::Vector3 geometryTarget{};
         static app::AIG_CourseNode* geometryPlayerNode = nullptr;
         static ULONGLONG geometryStamp = 0;
+        static app::Vector3 geometryOrigin{};
         // Door on the current route that still needs something before it opens.
         static PrepRequirement requirement;
         static ULONGLONG prepPoll = 0;
@@ -2234,7 +2246,7 @@ namespace ESP
                     next.push_back(chosen->position);
                     const bool sameGeometry = !changed && !manualChanged && geometryPlayerNode == playerNode
                         && geometryPortals == portals && Distance3(geometryTarget,chosen->position)<0.05f
-                        && now-geometryStamp<1000 && mainPoints.size()>=2;
+                        && now-geometryStamp<1000 && Distance3(geometryOrigin,playerPos)<0.5f && mainPoints.size()>=2;
 
 
                     if (sameGeometry) next=mainPoints;
@@ -2242,15 +2254,16 @@ namespace ESP
                         coarseSegments = false;
                         if (!fineNavigationEnabled || !FindFineRoute(playerNode,targetNode,playerPos,chosen->position,next))
                             coarseSegments = !RefineWalkPolyline(next, true);
-                        geometryPortals=portals;geometryTarget=chosen->position;geometryPlayerNode=playerNode;geometryStamp=now;
+                        geometryPortals=portals;geometryTarget=chosen->position;geometryPlayerNode=playerNode;geometryStamp=now;geometryOrigin=playerPos;
                     }
-                    // Preserve a consumed leading doorway when an otherwise identical route is rebuilt.
-                    if (mainPoints.size() >= 2 && next.size() > mainPoints.size()
-                        && Distance3(next.back(), mainPoints.back()) < 0.1f
-                        && Distance3(next[1], playerPos) < 2.0f)
-                        next.erase(next.begin() + 1);
+                    // Do not discard the first NavMesh corner just because it is near the player.
                     mainPoints = std::move(next);
                     validPathStamp = now;
+                    if(coarseSegments && now-lastRouteDiagnostic>3000){
+                        lastRouteDiagnostic=now;std::string line="NavCoarse: target="+chosen->label+" playerNode="+std::to_string(reinterpret_cast<uintptr_t>(playerNode));
+                        for(size_t i=1;i<portals.size();++i){bool breakable=false;line+=" [portal="+std::to_string(reinterpret_cast<uintptr_t>(portals[i]))+" status="+std::to_string(DoorStatusOf(portals[i],breakable))+"]";}
+                        il2cppi_log_write(line);
+                    }
                 }
                 else
                 {
@@ -2321,7 +2334,7 @@ namespace ESP
             if (points.empty()) return 0.0f;
             points.front() = playerPos;
             // Consume only the leading doorway. Never toggle every waypoint on a distance threshold.
-            while (points.size() > 2 && Distance3(points[1], playerPos) < 1.0f)
+            while (points.size() > 2 && Distance3(points[1], playerPos) < 0.25f)
                 points.erase(points.begin() + 1);
             return WalkPolylineLength(points);
         };
