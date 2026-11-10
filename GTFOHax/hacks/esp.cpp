@@ -21,6 +21,7 @@ namespace ESP
     static std::string PortalAlarmInfo(void* portal);
     static bool prepHasCoarseSegments = false;
     static bool prepGeometryPass = false;
+    static bool AppendWalkPath(const app::Vector3& from,const app::Vector3& to,std::vector<app::Vector3>& points,bool allowPartial);
     static app::AIG_CourseNode* PlayerCourseNode();   // defined with the field helpers below
     static int32_t ListSizeOf(void* list);
     static float   PortalExtraCost(void* portal);
@@ -1297,7 +1298,7 @@ namespace ESP
                 }
             }
             points={G::localPlayer->fields._.m_position};
-            if(AppendWalkPath(points.front(),pos,points)) {
+            if(AppendWalkPath(points.front(),pos,points,false)) {
                 if(Distance3(points.back(),pos)>0.05f)points.push_back(pos);
                 label=name;return true;
             }
