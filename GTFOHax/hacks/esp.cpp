@@ -20,6 +20,7 @@ namespace ESP
     static bool HasPrepAction(DoorRouteState state) { return state == DoorRouteState::Prerequisite || state == DoorRouteState::Scan; }
     static std::string PortalAlarmInfo(void* portal);
     static bool prepHasCoarseSegments = false;
+    static bool prepGeometryPass = false;
     static app::AIG_CourseNode* PlayerCourseNode();   // defined with the field helpers below
     static int32_t ListSizeOf(void* list);
     static float   PortalExtraCost(void* portal);
@@ -1295,6 +1296,13 @@ namespace ESP
                     return ResolvePrep(dimension, from, nested, targets, points, label, visiting, depth + 1);
                 }
             }
+            points={G::localPlayer->fields._.m_position};
+            if(AppendWalkPath(points.front(),pos,points)) {
+                if(Distance3(points.back(),pos)>0.05f)points.push_back(pos);
+                label=name;return true;
+            }
+            points.clear();
+            struct PrepGeometryScope { PrepGeometryScope(){prepGeometryPass=true;} ~PrepGeometryScope(){prepGeometryPass=false;} } geometryScope;
             float length = 0;
             if (!BuildPrepPath(dimension,from,pos,points,length,node)) {
                 points={G::localPlayer->fields._.m_position};
@@ -1679,7 +1687,7 @@ namespace ESP
             if (!FiniteRoutePoint(points[i])) { refined.push_back(points[i]);complete=false;continue; }
             if (!FiniteRoutePoint(refined.back())) {refined.push_back(points[i]);continue;}
             const size_t before = refined.size();
-            if (!AppendWalkPath(refined.back(), points[i], refined,preserveCourseRoute))
+            if (!AppendWalkPath(refined.back(), points[i], refined,preserveCourseRoute && !prepGeometryPass))
             {
                 // Partial results contain valid corners up to the disconnected/closed boundary.
                 if(!preserveCourseRoute)refined.resize(before);
@@ -2198,6 +2206,11 @@ namespace ESP
         static ULONGLONG prepAttempt = 0;
         static app::LG_BulkheadDoorController_Core* optionalDC = nullptr;
         static ULONGLONG optionalPoll = 0;
+        static ULONGLONG branchPrepStamp = 0;
+        static app::AIG_CourseNode* branchPrepNode = nullptr;
+        static uintptr_t branchPrepPortal = 0;
+        static std::string branchPrepAction;
+        static app::Vector3 branchPrepEnd{};
         static int previousBranchLayer = -1;
         static std::vector<app::Vector3> branchPoints;
         static std::string branchLabel;
@@ -2419,7 +2432,18 @@ namespace ESP
                 std::unordered_set<void*> visiting;std::vector<app::Vector3> prep;std::string name;
                 prepHasCoarseSegments=false;
                 const bool resolved=ResolvePrep(dimension,playerNode,branchRequirement,targets,prep,name,visiting);
+                const bool sameAction=resolved && prep.size()>=2 && prepPoints.size()>=2
+                    && branchPrepNode==playerNode && branchPrepPortal==reinterpret_cast<uintptr_t>(branchRequirement.portal)
+                    && branchPrepAction==name && Distance3(branchPrepEnd,prep.back())<0.1f
+                    && now-branchPrepStamp<1500;
+                if(sameAction)prep=prepPoints;
+                else if(resolved && prep.size()>=2) {
+                    branchPrepStamp=now;branchPrepNode=playerNode;
+                    branchPrepPortal=reinterpret_cast<uintptr_t>(branchRequirement.portal);
+                    branchPrepAction=name;branchPrepEnd=prep.back();
+                }
                 prepPoints=std::move(prep);prepLabel="Branch PREP: "+name;
+                if(prepHasCoarseSegments && !prepPoints.empty())prepLabel+=" [course segments: local path unverified]";
                 static std::string lastBranchPrep;
                 const auto diagnostic=prepLabel+" ok="+std::to_string(resolved)+" points="+std::to_string(prepPoints.size())
                     +" portal="+std::to_string(reinterpret_cast<uintptr_t>(branchRequirement.portal))
