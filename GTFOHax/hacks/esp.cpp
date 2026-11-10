@@ -724,7 +724,9 @@ namespace ESP
         const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
         const app::Vector3 position = G::localPlayer->fields._.m_position;
 
-        auto field = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(G::localPlayer, "<CourseNode>k__BackingField"));
+        auto field = app::PlayerAgent_get_CourseNode(reinterpret_cast<app::PlayerAgent*>(G::localPlayer), NULL);
+        if (!field) field = app::Agent_get_CourseNode(reinterpret_cast<app::Agent*>(G::localPlayer), NULL);
+        if (!field) field = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(G::localPlayer, "<CourseNode>k__BackingField"));
         if (!field)
             field = reinterpret_cast<app::AIG_CourseNode*>(FieldPtrOf(G::localPlayer, "_CourseNode_k__BackingField"));
 
@@ -1054,6 +1056,14 @@ namespace ESP
         return generator;
     }
 
+    static bool ScanSolved(void* portal)
+    {
+        auto door = FieldPtrOf(portal, "m_door");
+        auto locks = FieldPtrOf(door, "m_locksComp");
+        if (!locks) locks = FieldPtrOf(door, "m_locks");
+        auto puzzle = reinterpret_cast<app::ChainedPuzzleInstance*>(FieldPtrOf(locks, "<ChainedPuzzleToSolve>k__BackingField"));
+        return puzzle && IsUnityObjectAlive(puzzle) && app::ChainedPuzzleInstance_get_IsSolved(puzzle, NULL);
+    }
     static DoorRouteState ClassifyPortal(void* portal)
     {
         if (!portal) return DoorRouteState::Unknown;
@@ -1063,7 +1073,7 @@ namespace ESP
         // A chained-puzzle door only needs a scan at the door itself: you can walk through it, so it must
         // not be a prerequisite (nothing to fetch) nor count as a blocked door on the cyan route.
         if (status == 4 || status == 5 || status == 8)
-            return DoorRouteState::Scan;
+            return ScanSolved(portal) ? DoorRouteState::Passable : DoorRouteState::Scan;
         if (status == 3 || status == 6 || status == 15)
             return DoorRouteState::Prerequisite;
         if (status == 12 || status == 13 || status == 14)
