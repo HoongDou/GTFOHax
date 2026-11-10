@@ -502,6 +502,10 @@ namespace ESP
         std::string text;
     };
     extern std::vector<ObjectiveInfo> objectiveInfos;
+
+    // Changed whenever the active objective set changes: the world scan uses it to re-scan right away,
+    // because cells and generator clusters appear when their objective or zone activates.
+    extern std::string espObjectiveSignature;
     extern std::mutex objMtx;
 
     // Reads the manager's active + chained objective dictionaries. Game thread only.

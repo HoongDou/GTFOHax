@@ -438,7 +438,7 @@ namespace ESP
             const ULONGLONG autoNow = GetTickCount64();
             // Check all critical lists, allow up to 3 retries with longer intervals
             const bool anyEmpty = (items == 0 || carry == 0 || hsu == 0 || bulkheads == 0 || terminals == 0 || generators == 0 || keys == 0);
-            if (anyEmpty && s_autoRescans < 3 && autoNow - s_lastAutoRescan > 3000)
+            if (anyEmpty && s_autoRescans < 3 && autoNow - s_lastAutoRescan > 2500)
             {
                 s_lastAutoRescan = autoNow;
                 s_autoRescans++;
@@ -1331,7 +1331,7 @@ namespace ESP
                 char line[256];
                 snprintf(line,sizeof(line),"NavPerf: total=%.2fms local=%.2fms calls=%d cached=%d deferred=%d searches=%d fine=%d",
                     ms,navWork.localMs,navWork.localCalls,navWork.localHits,navWork.localDeferred,navSearches,fineNavigationEnabled?1:0);
-                il2cppi_log_write(line);
+                if (G::espDiagnostic) il2cppi_log_write(line);
             }
         }
     };
@@ -1701,6 +1701,7 @@ namespace ESP
     }
 
     std::vector<ObjectiveInfo> objectiveInfos;
+    std::string espObjectiveSignature;
     std::mutex objMtx;
 
     static std::string BlockText(void* block)
@@ -2269,6 +2270,11 @@ namespace ESP
         {
             std::lock_guard<std::mutex> lock(objMtx);
             objectiveInfos = result;
+            std::string signature;
+            for (const auto& info : result)
+                signature += std::to_string(info.layer) + ":" + std::to_string(info.chain) + ":" +
+                             std::to_string(info.type) + "|";
+            espObjectiveSignature = signature;
         }
 
         std::string signature;
@@ -2366,19 +2372,131 @@ namespace ESP
     // when a cell objective starts, generator clusters and terminals when their zone builds - none of
     // those are picked up afterwards, which is why a manual Rescan was needed every time.
     // This sweeps one dynamic type per tick so they appear on their own: full cycle is six steps.
+    // Scans one dynamic world type and returns how many objects the list holds afterwards. The list of
+    // types mirrors Rescan(); keeping it in one place means the periodic sweep can never silently skip a
+    // type the way the previous six-type version skipped bulkhead controllers and small pickups.
+    static int ScanWorldType(int type, std::string& log)
+    {
+        switch (type)
+        {
+        case 0:
+            RescanList<app::ConsumablePickup_Core, WorldPickupItem>("ConsumablePickup_Core",
+                G::worldItemsMtx, worldItems,
+                [](app::ConsumablePickup_Core* c) { return WorldPickupItem(reinterpret_cast<app::LG_PickupItem_Sync*>(c->fields.m_sync)); }, log);
+            { std::lock_guard<std::mutex> lk(G::worldItemsMtx); return static_cast<int>(worldItems.size()); }
+        case 1:
+            RescanList<app::GenericSmallPickupItem_Core, WorldGenericItem>("GenericSmallPickupItem_Core",
+                G::worldGenericMtx, worldGenerics,
+                [](app::GenericSmallPickupItem_Core* c) { return WorldGenericItem(c); }, log);
+            { std::lock_guard<std::mutex> lk(G::worldGenericMtx); return static_cast<int>(worldGenerics.size()); }
+        case 2:
+            RescanList<app::ResourcePackPickup, WorldResourceItem>("ResourcePackPickup",
+                G::worldResourcePackMtx, worldResourcePacks,
+                [](app::ResourcePackPickup* c) { return WorldResourceItem(c); }, log);
+            { std::lock_guard<std::mutex> lk(G::worldResourcePackMtx); return static_cast<int>(worldResourcePacks.size()); }
+        case 3:
+            RescanList<app::CarryItemPickup_Core, WorldCarryItem>("CarryItemPickup_Core",
+                G::worldCarryMtx, worldCarryItems,
+                [](app::CarryItemPickup_Core* c) { return WorldCarryItem(c); }, log);
+            { std::lock_guard<std::mutex> lk(G::worldCarryMtx); return static_cast<int>(worldCarryItems.size()); }
+        case 4:
+            RescanList<app::KeyItemPickup_Core, WorldKeyItem>("KeyItemPickup_Core",
+                G::worldKeyMtx, worldKeys,
+                [](app::KeyItemPickup_Core* c) { return WorldKeyItem(c); }, log);
+            { std::lock_guard<std::mutex> lk(G::worldKeyMtx); return static_cast<int>(worldKeys.size()); }
+        case 5:
+            RescanList<app::ArtifactPickup_Core, WorldArtifactItem>("ArtifactPickup_Core",
+                G::worldArtifMtx, worldArtifacts,
+                [](app::ArtifactPickup_Core* c) { return WorldArtifactItem(c); }, log);
+            { std::lock_guard<std::mutex> lk(G::worldArtifMtx); return static_cast<int>(worldArtifacts.size()); }
+        case 6:
+            RescanList<app::LG_HSU, WorldHSUItem>("LG_HSU",
+                G::worldHSUMtx, worldHSUItems,
+                [](app::LG_HSU* c) { return WorldHSUItem(c); }, log);
+            { std::lock_guard<std::mutex> lk(G::worldHSUMtx); return static_cast<int>(worldHSUItems.size()); }
+        case 7:
+            RescanList<app::LG_BulkheadDoorController_Core, WorldBulkheadDC>("LG_BulkheadDoorController_Core",
+                G::worldBulkheadMtx, worldBulkheadDCs,
+                [](app::LG_BulkheadDoorController_Core* c) { return WorldBulkheadDC(c); }, log);
+            { std::lock_guard<std::mutex> lk(G::worldBulkheadMtx); return static_cast<int>(worldBulkheadDCs.size()); }
+        case 8:
+            RescanList<app::LG_ComputerTerminal, WorldTerminalItem>("LG_ComputerTerminal",
+                G::worldTerminalsMtx, worldTerminals,
+                [](app::LG_ComputerTerminal* c) { return WorldTerminalItem(c); }, log);
+            { std::lock_guard<std::mutex> lk(G::worldTerminalsMtx); return static_cast<int>(worldTerminals.size()); }
+        case 9:
+            RescanList<app::LG_PowerGeneratorCluster, WorldGeneratorClusterRef>("LG_PowerGeneratorCluster",
+                G::worldGeneratorMtx, worldGeneratorClusters,
+                [](app::LG_PowerGeneratorCluster* c) { return WorldGeneratorClusterRef(c); }, log);
+            { std::lock_guard<std::mutex> lk(G::worldGeneratorMtx); return static_cast<int>(worldGeneratorClusters.size()); }
+        default:
+            RescanList<app::LG_PowerGenerator_Core, WorldGeneratorCoreRef>("LG_PowerGenerator_Core",
+                G::worldGeneratorMtx, worldGenerators,
+                [](app::LG_PowerGenerator_Core* core) { return WorldGeneratorCoreRef(core); }, log);
+            { std::lock_guard<std::mutex> lk(G::worldGeneratorMtx); return static_cast<int>(worldGenerators.size()); }
+        }
+    }
+
+    namespace
+    {
+        constexpr int kWorldScanTypes = 11;
+        constexpr ULONGLONG kWorldScanFastMs = 400;      // during the initial/objective pass
+        constexpr ULONGLONG kWorldScanSlowMs = 1500;     // steady state: one type per 1.5 s, 11 types ~16 s
+        const char* const kWorldScanNames[kWorldScanTypes] = {
+            "ConsumablePickup_Core", "GenericSmallPickupItem_Core", "ResourcePackPickup",
+            "CarryItemPickup_Core", "KeyItemPickup_Core", "ArtifactPickup_Core",
+            "LG_HSU", "LG_BulkheadDoorController_Core", "LG_ComputerTerminal",
+            "LG_PowerGeneratorCluster", "LG_PowerGenerator_Core" };
+    }
+
+    // One line per level: how many generator objects exist, how many resolve to a position, and their keys.
+    // A generator the ESP cannot draw is otherwise indistinguishable from one that was never scanned.
+    static void LogGeneratorDiagnostics()
+    {
+        static void* s_lastPlayer = nullptr;
+        static auto s_lastDimension = static_cast<app::eDimensionIndex__Enum>(-1);
+        if (!G::localPlayer)
+            return;
+        const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
+        if (s_lastPlayer == G::localPlayer && s_lastDimension == dimension)
+            return;
+        s_lastPlayer = G::localPlayer;
+        s_lastDimension = dimension;
+
+        int clusters = 0, cores = 0, positioned = 0;
+        std::string keys;
+        {
+            std::lock_guard<std::mutex> lk(G::worldGeneratorMtx);
+            clusters = static_cast<int>(worldGeneratorClusters.size());
+            cores = static_cast<int>(worldGenerators.size());
+            for (auto& entry : worldGenerators)
+            {
+                app::Vector3 position;
+                if (!entry.core || !entry.alive())
+                    continue;
+                if (GetGeneratorCorePosition(entry.core, position))
+                    ++positioned;
+                if (keys.size() < 120)
+                {
+                    std::string key = il2cppi_to_string(entry.core->fields.m_itemKey);
+                    if (!key.empty())
+                        keys += (keys.empty() ? "" : ",") + key;
+                }
+            }
+        }
+        il2cppi_log_write("GenDiag: clusters=" + std::to_string(clusters) + " cores=" + std::to_string(cores) +
+                          " positioned=" + std::to_string(positioned) + " keys=[" + keys + "]");
+    }
+
     void UpdateWorldScan()
     {
-        // Every world object is spawned during the level load, so continuous polling only bought frame
-        // time: the log showed a full type lookup every 150 ms. Instead run one bounded sweep per level -
-        // two passes over the six dynamic types, spaced out to let late spawners appear - and then do
-        // nothing at all until the level changes.
+        // world_spawn 已把整张图的对象建好，所以不做周期扫描：
+        //   - 局内注入：关卡已加载完，由 UpdateNavAssistant 的 AutoRescan 补扫一次；
+        //   - 关卡加载/切换：玩家或维度变化时，在这里完整 Rescan 一次。
         static void* s_lastPlayer = nullptr;
         static app::eDimensionIndex__Enum s_lastDimension = static_cast<app::eDimensionIndex__Enum>(-1);
-        static int s_stepsLeft = 0;
-        static int s_step = 0;
-        static int s_epoch = 0;
-        static ULONGLONG s_nextStep = 0;
-        static bool s_probed = false;
+        static ULONGLONG s_dueAt = 0;
+        static bool s_pending = false;
 
         if (!G::localPlayer)
             return;
@@ -2388,67 +2506,16 @@ namespace ESP
         {
             s_lastPlayer = G::localPlayer;
             s_lastDimension = dimension;
-            ++s_epoch;
-            s_stepsLeft = 12;                       // two passes over six types
-            s_step = 0;
-            s_nextStep = GetTickCount64() + 1500;   // let the level finish spawning first
+            s_dueAt = GetTickCount64() + 1000;
+            s_pending = true;
         }
 
-        if (s_stepsLeft <= 0)
-            return;                                 // steady state: no work, no cost
-
-        const ULONGLONG now = GetTickCount64();
-        if (now < s_nextStep)
+        if (!s_pending || GetTickCount64() < s_dueAt)
             return;
-        s_nextStep = now + 600;                     // one type per 600 ms -> a pass takes ~3.6 s
-        --s_stepsLeft;
 
-        std::string log;
-        if (!s_probed)
-        {
-            // FindType() needs the direct il2cpp exports resolved; a mid-level injection can reach this
-            // path before anybody pressed Rescan.
-            ProbeIl2Cpp(log);
-            s_probed = true;
-        }
-
-        switch (s_step++ % 6)
-        {
-        case 0:
-            RescanList<app::CarryItemPickup_Core, WorldCarryItem>("CarryItemPickup_Core",
-                G::worldCarryMtx, worldCarryItems,
-                [](app::CarryItemPickup_Core* c) { return WorldCarryItem(c); }, log);
-            break;
-        case 1:
-            RescanList<app::LG_PowerGeneratorCluster, WorldGeneratorClusterRef>("LG_PowerGeneratorCluster",
-                G::worldGeneratorMtx, worldGeneratorClusters,
-                [](app::LG_PowerGeneratorCluster* c) { return WorldGeneratorClusterRef(c); }, log);
-            break;
-        case 2:
-            RescanList<app::LG_PowerGenerator_Core, WorldGeneratorCoreRef>("LG_PowerGenerator_Core",
-                G::worldGeneratorMtx, worldGenerators,
-                [](app::LG_PowerGenerator_Core* core) { return WorldGeneratorCoreRef(core); }, log);
-            break;
-        case 3:
-            RescanList<app::LG_HSU, WorldHSUItem>("LG_HSU",
-                G::worldHSUMtx, worldHSUItems,
-                [](app::LG_HSU* c) { return WorldHSUItem(c); }, log);
-            break;
-        case 4:
-            RescanList<app::LG_ComputerTerminal, WorldTerminalItem>("LG_ComputerTerminal",
-                G::worldTerminalsMtx, worldTerminals,
-                [](app::LG_ComputerTerminal* c) { return WorldTerminalItem(c); }, log);
-            break;
-        default:
-            RescanList<app::KeyItemPickup_Core, WorldKeyItem>("KeyItemPickup_Core",
-                G::worldKeyMtx, worldKeys,
-                [](app::KeyItemPickup_Core* c) { return WorldKeyItem(c); }, log);
-            break;
-        }
-
-        // One line per sweep instead of one per type.
-        if (s_stepsLeft == 0)
-            il2cppi_log_write("WorldScan: sweep done (epoch " + std::to_string(s_epoch) + ")" + log);
+        s_pending = false;
+        Rescan();
+        LogGeneratorDiagnostics();
     }
 
     void Init()
