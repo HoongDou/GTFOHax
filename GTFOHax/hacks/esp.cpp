@@ -1629,25 +1629,11 @@ namespace ESP
     static bool RefineWalkPolyline(std::vector<app::Vector3>& points, bool preserveCourseRoute = false)
     {
         if (points.size() < 2) return false;
-        // Prefer one complete walking corridor: intermediate room/portal centres may sit across a wall.
-        std::vector<app::Vector3> whole{points.front()};
-        if(FiniteRoutePoint(points.back()) && AppendWalkPath(points.front(),points.back(),whole,preserveCourseRoute))
-        {
-            if(Distance3(whole.back(),points.back())>0.05f)whole.push_back(points.back());
-            points=std::move(whole);return true;
-        }
-        const bool partialPrefix=whole.size()>1;
-        bool complete = !partialPrefix;
-        std::vector<app::Vector3> refined=partialPrefix?whole:std::vector<app::Vector3>{points.front()};
-        size_t resume=1;
-        if(partialPrefix) {
-            float nearest=FLT_MAX;
-            for(size_t i=1;i<points.size();++i) {
-                const float distance=Distance3(whole.back(),points[i]);
-                if(distance<nearest){nearest=distance;resume=i;}
-            }
-        }
-        for (size_t i = resume; i < points.size(); ++i)
+        // The course chain owns portal order. Never attach a global partial endpoint to a nearby
+        // later portal: vertically adjacent doors may be spatially close but topologically distinct.
+        bool complete = true;
+        std::vector<app::Vector3> refined{points.front()};
+        for (size_t i = 1; i < points.size(); ++i)
         {
             if (!FiniteRoutePoint(points[i])) { refined.push_back(points[i]);complete=false;continue; }
             if (!FiniteRoutePoint(refined.back())) {refined.push_back(points[i]);continue;}
@@ -2284,7 +2270,8 @@ namespace ESP
                     validPathStamp = now;
                     if(coarseSegments && now-lastRouteDiagnostic>3000){
                         lastRouteDiagnostic=now;std::string line="NavCoarse: target="+chosen->label+" playerNode="+std::to_string(reinterpret_cast<uintptr_t>(playerNode));
-                        for(size_t i=1;i<portals.size();++i){bool breakable=false;line+=" [portal="+std::to_string(reinterpret_cast<uintptr_t>(portals[i]))+" status="+std::to_string(DoorStatusOf(portals[i],breakable))+"]";}
+                        for(size_t i=1;i<portals.size();++i){bool breakable=false;app::Vector3 portalPoint{};FieldVector3Of(portals[i],"m_position",portalPoint);
+                            line+=" [portal="+std::to_string(reinterpret_cast<uintptr_t>(portals[i]))+" status="+std::to_string(DoorStatusOf(portals[i],breakable))+" y="+std::to_string(portalPoint.y)+"]";}
                         il2cppi_log_write(line);
                     }
                 }
