@@ -34,6 +34,8 @@ namespace ESP
     enum class KeyLocation { NotObserved, OnGround, Carried };
     static KeyLocation FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel, app::AIG_CourseNode** outNode = nullptr);
     static int DoorStatusOf(void* portal, bool& breakable);
+    static bool DoorStatusIsPassable(int status);
+    static bool IsLockedBulkheadPortal(void* portal);
     static bool GeneratorNeedsPower(app::LG_PowerGenerator_Core* generator);
     static bool BuildPrepPath(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* fromNode,
                               const app::Vector3& targetPos, std::vector<app::Vector3>& outPoints, float& outLength,
@@ -869,7 +871,7 @@ namespace ESP
                     continue;
 
                 bool gateBreakable=false;
-                if(excludeLockedBulkhead && DoorStatusOf(portal,gateBreakable)==15) continue;
+                if(excludeLockedBulkhead && IsLockedBulkheadPortal(portal)) continue;
                 const auto state = ClassifyPortal(portal);
                 if (state == DoorRouteState::Unknown) unknownEdge = true;
                 if (state == DoorRouteState::Blocked
@@ -961,6 +963,22 @@ namespace ESP
     // Weak 0xEE) and <DoorType>k__BackingField. The earlier names (m_lastStatus / m_currentStatus)
     // do not exist, so weak doors always read as Closed and every one of them was penalised even when
     // standing open - that is what made routes detour around open doors.
+    static bool IsLockedBulkheadPortal(void* portal)
+    {
+        if (!portal)
+            return false;
+        bool breakable = true;
+        const int status = DoorStatusOf(portal, breakable);
+        if (status == 15)
+            return true;
+        auto door = FieldPtrOf(portal, "m_door");
+        auto locks = FieldPtrOf(door, "m_locksComp");
+        if (!locks)
+            locks = FieldPtrOf(door, "m_locks");
+        return locks && FieldPtrOf(locks, "m_bulkheadDCNeeded") != nullptr
+            && !DoorStatusIsPassable(status);
+    }
+
     static int DoorStatusOf(void* portal, bool& breakable)
     {
         breakable = true;
@@ -1982,9 +2000,16 @@ namespace ESP
             uintptr_t identity=0; int chain=-1; bool observed=false; NavTarget last;
         };
         static RootContext root;
-        if(root.player!=G::localPlayer || root.layer!=layer || root.dimension!=dimension
-            || root.controller!=active)
-        {root={};root.player=G::localPlayer;root.layer=layer;root.dimension=dimension;root.controller=active;}
+        static std::unordered_set<uintptr_t> retiredControllers;
+        if(root.player!=G::localPlayer || root.layer!=layer || root.dimension!=dimension)
+        {
+            root={};
+            root.player=G::localPlayer;
+            root.layer=layer;
+            root.dimension=dimension;
+            retiredControllers.clear();
+        }
+        root.controller=active;
         if (layer < 1 || layer > 2) return false;
         auto connectedDoor = [&](app::LG_BulkheadDoorController_Core* dc) {
             app::LG_SecurityDoor* door = nullptr;
@@ -1994,6 +2019,22 @@ namespace ESP
             return door;
         };
         if (active && (!IsUnityObjectAlive(active) || !connectedDoor(active))) active = nullptr;
+        if (active)
+        {
+            auto activeDoor = connectedDoor(active);
+            uint8_t activeDoorStatus = 0;
+            const bool activeOpen = activeDoor
+                && FieldByteOf(activeDoor, "<LastStatus>k__BackingField", activeDoorStatus)
+                && (activeDoorStatus == 9 || activeDoorStatus == 10 || activeDoorStatus == 11 || activeDoorStatus == 16);
+            auto zone = reinterpret_cast<app::LG_Zone*>(FieldPtrOf(from, "m_zone"));
+            auto playerLayer = zone ? zone->fields.m_layer : nullptr;
+            const bool insideBranch = playerLayer && static_cast<int>(playerLayer->fields.m_type) == layer;
+            if (activeOpen && insideBranch)
+            {
+                retiredControllers.insert(reinterpret_cast<uintptr_t>(active));
+                active = nullptr;
+            }
+        }
         // Keep the chosen branch controller through key consumption, scan and door entry.
         if (!active)
         {
@@ -2005,6 +2046,8 @@ namespace ESP
             for(auto& dc:worldBulkheadDCs)
             {
                 ++seen;
+                const auto controllerId = reinterpret_cast<uintptr_t>(dc.bulkheadDC);
+                if (retiredControllers.count(controllerId)) continue;
                 if(!dc.alive()||!connectedDoor(dc.bulkheadDC)||!dc.bulkheadDC->fields.m_stateReplicator)continue;
                 ++connected;
                 auto node=app::LG_BulkheadDoorController_Core_get_SpawnNode(dc.bulkheadDC,NULL);
@@ -2036,7 +2079,7 @@ namespace ESP
                 }
                 if(!node || FieldPtrOf(node,"m_dimension")!=FieldPtrOf(from,"m_dimension")){++nodeMissing;continue;}
                 std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=alreadyOpen?-1:0;
-                if(!FindCoursePath(from,node,chain,cost,nullptr,nullptr,false,nullptr,true)){++noRoute;continue;}
+                if(!FindCoursePath(from,node,chain,cost,nullptr,nullptr,true,nullptr,true)){++noRoute;continue;}
                 std::vector<app::Vector3> walk{playerPos};
                 if(category<=0 && AppendWalkPath(playerPos,position,walk)) cost=WalkPolylineLength(walk);
                 else cost+=Distance3(position,app::AIG_CourseNode_get_Position(node,NULL));

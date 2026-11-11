@@ -1557,16 +1557,22 @@ void RenderAimbotESP()
 
 // Route drawn as connected world-space segments from the player's node to the objective node.
 //
-// The route's first vertex is the player's own position, and in a first-person camera that point sits
-// at (almost) zero depth along the view axis: its clip w is ~0. Dividing by that w threw the start of
-// the first segment thousands of pixels off screen, and because w changes sign as the player shifts
-// sideways the start point flipped from one side of the screen to the other on every strafe. Walking
-// forward barely dented it, which is exactly why panning left and right looked so much worse.
-// Clipping against a real view depth instead keeps that point on a fixed plane, where it slides
-// smoothly off the edge as the route turns away from the camera.
+// The previous version clipped the near plane at 0.001, i.e. one millimetre in front of the camera.
+// The route's first vertex is the player's own position, which in a first-person camera sits at
+// (almost) zero depth along the view axis. So that end of the first segment either survived with a w
+// of a few thousandths, or was cut at exactly w = 0.001 - and either way it was then divided by that
+// w, which puts it thousands of pixels off screen. Strafing sideways changes the sign and size of
+// that near-zero depth constantly, so the visible end of the first segment swung across the screen;
+// walking forward barely moves the lateral term, which is why panning left and right looked worse.
 //
-// Line, waypoint dots, endcap and label all go through this one projection, so they can never disagree
-// about where the near plane is.
+// Clipping at a usable view depth instead keeps that end on a fixed plane, where it slides smoothly
+// out of frame as the route turns away from the camera. This is a display threshold chosen for
+// projection stability, not the game camera's true near plane - it is deliberately further out, so
+// navigation geometry closer than this to the camera is not drawn at all.
+//
+// It does not fix camera/position sampling timing: the matrix still comes from the game-thread
+// update, and the route's live start point is still read at draw time. If the line keeps jittering
+// *relative to the ground* with geometry unchanged, that is the remaining suspect, not this clip.
 static constexpr float kNavNearDepth = 0.25f;
 
 struct NavClipPoint { float x, y, z, w; };
@@ -1578,9 +1584,20 @@ struct NavProjection
     app::Matrix4x4 matrix{};
     int width = 0;
     int height = 0;
+    bool matrixFinite = false;
 
-    bool usable() const { return width > 0 && height > 0; }
+    bool usable() const { return matrixFinite && width > 0 && height > 0; }
 };
+
+static bool NavMatrixFinite(const app::Matrix4x4& m)
+{
+    const float v[16] = {m.m00, m.m01, m.m02, m.m03, m.m10, m.m11, m.m12, m.m13,
+        m.m20, m.m21, m.m22, m.m23, m.m30, m.m31, m.m32, m.m33};
+    for (float f : v)
+        if (!std::isfinite(f))
+            return false;
+    return true;
+}
 
 static NavProjection CaptureNavProjection()
 {
@@ -1591,6 +1608,9 @@ static NavProjection CaptureNavProjection()
     }
     out.width = G::screenWidth;
     out.height = G::screenHeight;
+    // A non-finite matrix makes every clip-plane comparison read false, which silently degrades the
+    // clip into an unclipped divide by a NaN w. Reject it once here rather than per segment.
+    out.matrixFinite = NavMatrixFinite(out.matrix);
     return out;
 }
 
@@ -1646,14 +1666,26 @@ static bool ClipNavSegment(const NavProjection& projection, const app::Vector3& 
     return true;
 }
 
-// Endcap and label marker: same near plane as the segments, so a circle never appears where its route
-// has already been clipped away.
+static bool NavScreenFinite(const ImVec2& p)
+{
+    return std::isfinite(p.x) && std::isfinite(p.y);
+}
+
+// Endcap and label marker. Depth uses the same threshold as the segments so the circle and the line
+// disappear together as a target goes behind the camera. The side planes are deliberately NOT applied
+// here, matching how the label used to behave: a marker whose centre just left the screen still
+// draws, so a label neither pops in and out at the edge nor vanishes while its text is still visible.
+// The cost is that the circle can sit slightly outside where the route was clipped to the frame edge.
 static bool ProjectNavPoint(const NavProjection& projection, const app::Vector3& world, ImVec2& out)
 {
     if (!NavFinite(world)) return false;
     const NavClipPoint c = NavTransform(projection, world);
-    if (!(c.w > kNavNearDepth)) return false;
-    out = NavToScreen(projection, c);
+    // Same side of the depth threshold as the segment clip (w - near >= 0), so a target that sits
+    // exactly on the threshold is treated identically by the line and by its marker.
+    if (!(c.w >= kNavNearDepth)) return false;
+    const ImVec2 screen = NavToScreen(projection, c);
+    if (!NavScreenFinite(screen)) return false;
+    out = screen;
     return true;
 }
 
@@ -1667,6 +1699,8 @@ static void DrawNavRoute(ImDrawList* draw, const NavProjection& projection,
             continue;
         const ImVec2 a = NavToScreen(projection, first);
         const ImVec2 b = NavToScreen(projection, last);
+        if (!NavScreenFinite(a) || !NavScreenFinite(b))
+            continue;
         draw->AddLine(a, b, color, 2.0f);
         draw->AddCircleFilled(a, 2.0f, color);
     }
