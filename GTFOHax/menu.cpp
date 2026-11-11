@@ -1556,36 +1556,120 @@ void RenderAimbotESP()
 }
 
 // Route drawn as connected world-space segments from the player's node to the objective node.
-// Clip navigation segments in homogeneous space before perspective division.
-static bool ProjectNavSegment(const app::Vector3& from, const app::Vector3& to, ImVec2& a, ImVec2& b)
+//
+// The route's first vertex is the player's own position, and in a first-person camera that point sits
+// at (almost) zero depth along the view axis: its clip w is ~0. Dividing by that w threw the start of
+// the first segment thousands of pixels off screen, and because w changes sign as the player shifts
+// sideways the start point flipped from one side of the screen to the other on every strafe. Walking
+// forward barely dented it, which is exactly why panning left and right looked so much worse.
+// Clipping against a real view depth instead keeps that point on a fixed plane, where it slides
+// smoothly off the edge as the route turns away from the camera.
+//
+// Line, waypoint dots, endcap and label all go through this one projection, so they can never disagree
+// about where the near plane is.
+static constexpr float kNavNearDepth = 0.25f;
+
+struct NavClipPoint { float x, y, z, w; };
+
+// One projection snapshot per frame. The matrix is copied once, so every segment of every route is
+// projected against the same camera state instead of re-reading the global mid-frame.
+struct NavProjection
 {
-    if (!std::isfinite(from.x)||!std::isfinite(from.y)||!std::isfinite(from.z)
-        ||!std::isfinite(to.x)||!std::isfinite(to.y)||!std::isfinite(to.z)) return false;
-    struct ClipPoint { float x, y, z, w; };
-    const auto matrix = G::renderViewMatrix;
-    auto transform = [&](const app::Vector3& p) {
-        return ClipPoint{
-            matrix.m00*p.x + matrix.m01*p.y + matrix.m02*p.z + matrix.m03,
-            matrix.m10*p.x + matrix.m11*p.y + matrix.m12*p.z + matrix.m13,
-            matrix.m20*p.x + matrix.m21*p.y + matrix.m22*p.z + matrix.m23,
-            matrix.m30*p.x + matrix.m31*p.y + matrix.m32*p.z + matrix.m33};
-    };
-    auto first = transform(from), last = transform(to);
-    auto clip = [&](float fa, float fb) {
-        if (fa < 0 && fb < 0) return false;
-        if (fa >= 0 && fb >= 0) return true;
-        const float t = fa / (fa - fb);
-        const ClipPoint p{first.x+(last.x-first.x)*t, first.y+(last.y-first.y)*t,
-            first.z+(last.z-first.z)*t, first.w+(last.w-first.w)*t};
-        if (fa < 0) first = p; else last = p;
-        return true;
-    };
-    if (!clip(first.z-0.001f,last.z-0.001f) || !clip(first.w-0.001f,last.w-0.001f)
-        || !clip(first.x+first.w,last.x+last.w) || !clip(first.w-first.x,last.w-last.x)
-        || !clip(first.y+first.w,last.y+last.w) || !clip(first.w-first.y,last.w-last.y)) return false;
-    a = ImVec2((first.x/first.w+1)*0.5f*G::screenWidth, (1-first.y/first.w)*0.5f*G::screenHeight);
-    b = ImVec2((last.x/last.w+1)*0.5f*G::screenWidth, (1-last.y/last.w)*0.5f*G::screenHeight);
+    app::Matrix4x4 matrix{};
+    int width = 0;
+    int height = 0;
+
+    bool usable() const { return width > 0 && height > 0; }
+};
+
+static NavProjection CaptureNavProjection()
+{
+    NavProjection out;
+    {
+        std::lock_guard<std::mutex> lock(G::matrixMtx);
+        out.matrix = G::renderViewMatrix;
+    }
+    out.width = G::screenWidth;
+    out.height = G::screenHeight;
+    return out;
+}
+
+static bool NavFinite(const app::Vector3& v)
+{
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+static NavClipPoint NavTransform(const NavProjection& projection, const app::Vector3& v)
+{
+    const auto& m = projection.matrix;
+    return NavClipPoint{
+        m.m00 * v.x + m.m01 * v.y + m.m02 * v.z + m.m03,
+        m.m10 * v.x + m.m11 * v.y + m.m12 * v.z + m.m13,
+        m.m20 * v.x + m.m21 * v.y + m.m22 * v.z + m.m23,
+        m.m30 * v.x + m.m31 * v.y + m.m32 * v.z + m.m33};
+}
+
+static ImVec2 NavToScreen(const NavProjection& projection, const NavClipPoint& c)
+{
+    return ImVec2((c.x / c.w + 1.0f) * 0.5f * (float)projection.width,
+        (1.0f - c.y / c.w) * 0.5f * (float)projection.height);
+}
+
+// Sutherland-Hodgman against a single plane, evaluated on the pre-division clip coordinates so the cut
+// lands exactly where the edge crosses the plane.
+static bool NavClipPlane(NavClipPoint& first, NavClipPoint& last, float fa, float fb)
+{
+    if (fa < 0.0f && fb < 0.0f) return false;
+    if (fa >= 0.0f && fb >= 0.0f) return true;
+    const float denom = fa - fb;
+    const float t = denom != 0.0f ? fa / denom : 0.0f;
+    const NavClipPoint cut{first.x + (last.x - first.x) * t,
+        first.y + (last.y - first.y) * t,
+        first.z + (last.z - first.z) * t,
+        first.w + (last.w - first.w) * t};
+    if (fa < 0.0f) first = cut; else last = cut;
     return true;
+}
+
+static bool ClipNavSegment(const NavProjection& projection, const app::Vector3& from, const app::Vector3& to,
+    NavClipPoint& first, NavClipPoint& last)
+{
+    if (!NavFinite(from) || !NavFinite(to)) return false;
+    first = NavTransform(projection, from);
+    last = NavTransform(projection, to);
+    // Depth first: this is the plane that keeps every later division finite and positive.
+    if (!NavClipPlane(first, last, first.w - kNavNearDepth, last.w - kNavNearDepth)) return false;
+    if (!NavClipPlane(first, last, first.x + first.w, last.x + last.w)) return false;
+    if (!NavClipPlane(first, last, first.w - first.x, last.w - last.x)) return false;
+    if (!NavClipPlane(first, last, first.y + first.w, last.y + last.w)) return false;
+    if (!NavClipPlane(first, last, first.w - first.y, last.w - last.y)) return false;
+    return true;
+}
+
+// Endcap and label marker: same near plane as the segments, so a circle never appears where its route
+// has already been clipped away.
+static bool ProjectNavPoint(const NavProjection& projection, const app::Vector3& world, ImVec2& out)
+{
+    if (!NavFinite(world)) return false;
+    const NavClipPoint c = NavTransform(projection, world);
+    if (!(c.w > kNavNearDepth)) return false;
+    out = NavToScreen(projection, c);
+    return true;
+}
+
+static void DrawNavRoute(ImDrawList* draw, const NavProjection& projection,
+    const std::vector<app::Vector3>& points, ImU32 color)
+{
+    for (size_t i = 1; i < points.size(); i++)
+    {
+        NavClipPoint first, last;
+        if (!ClipNavSegment(projection, points[i - 1], points[i], first, last))
+            continue;
+        const ImVec2 a = NavToScreen(projection, first);
+        const ImVec2 b = NavToScreen(projection, last);
+        draw->AddLine(a, b, color, 2.0f);
+        draw->AddCircleFilled(a, 2.0f, color);
+    }
 }
 
 void RenderNavPath()
@@ -1626,22 +1710,20 @@ void RenderNavPath()
     if (points.size() < 2 && prepPoints.size() < 2 && bulkheadPoints.size() < 2)
         return;
 
-    // Search follows Nav refresh; the first point follows the player every frame -
-    // otherwise the line visibly lags behind and looks stuttery even at high frame rates.
-    if (G::localPlayer && !points.empty())
-        points.front() = G::localPlayer->fields._.m_position;
+    const NavProjection projection = CaptureNavProjection();
+    if (!projection.usable())
+        return;
 
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
     const ImU32 lineColor = IM_COL32(80, 200, 255, 220);
 
-    for (size_t i = 1; i < points.size(); i++)
-    {
-        ImVec2 a, b;
-        if (!ProjectNavSegment(points[i - 1], points[i], a, b))
-            continue;
-        draw->AddLine(a, b, lineColor, 2.0f);
-        draw->AddCircleFilled(a, 2.0f, lineColor);
-    }
+    // The route's stored first vertex is the player position from the last game-thread refresh, which
+    // can be a whole frame stale. Feed the live position in at draw time so the line starts at the
+    // player, but do it here, on a local copy, so the shared route buffer stays untouched.
+    if (G::localPlayer && !points.empty())
+        points.front() = G::localPlayer->fields._.m_position;
+
+    DrawNavRoute(draw, projection, points, lineColor);
 
     // Secondary route in a different colour: the cell (or generator) that unlocks a door on the way.
     if (!prepLabel.empty() && prepPoints.size() >= 2)
@@ -1650,17 +1732,10 @@ void RenderNavPath()
             prepPoints.front() = G::localPlayer->fields._.m_position;
 
         const ImU32 prepColor = IM_COL32(255, 170, 60, 220);
-        for (size_t i = 1; i < prepPoints.size(); i++)
-        {
-            ImVec2 a, b;
-            if (!ProjectNavSegment(prepPoints[i - 1], prepPoints[i], a, b))
-                continue;
-            draw->AddLine(a, b, prepColor, 2.0f);
-            draw->AddCircleFilled(a, 2.0f, prepColor);
-        }
+        DrawNavRoute(draw, projection, prepPoints, prepColor);
 
         ImVec2 prepEnd;
-        if (Math::WorldToScreen(prepPoints.back(), prepEnd))
+        if (ProjectNavPoint(projection, prepPoints.back(), prepEnd))
         {
             draw->AddCircle(prepEnd, 7.0f, prepColor, 12, 2.0f);
             ImGui::PushFont(G::espFont);
@@ -1671,7 +1746,7 @@ void RenderNavPath()
     }
 
     ImVec2 endScreen;
-    if (!points.empty() && Math::WorldToScreen(points.back(), endScreen))
+    if (!points.empty() && ProjectNavPoint(projection, points.back(), endScreen))
     {
         draw->AddCircle(endScreen, 8.0f, lineColor, 12, 2.0f);
         if (!label.empty())
@@ -1692,17 +1767,10 @@ void RenderNavPath()
             bulkheadPoints.front() = G::localPlayer->fields._.m_position;
 
         const ImU32 bulkheadColor = IM_COL32(180, 100, 255, 220); // Purple color
-        for (size_t i = 1; i < bulkheadPoints.size(); i++)
-        {
-            ImVec2 a, b;
-            if (!ProjectNavSegment(bulkheadPoints[i - 1], bulkheadPoints[i], a, b))
-                continue;
-            draw->AddLine(a, b, bulkheadColor, 2.0f);
-            draw->AddCircleFilled(a, 2.0f, bulkheadColor);
-        }
+        DrawNavRoute(draw, projection, bulkheadPoints, bulkheadColor);
 
         ImVec2 bulkheadEnd;
-        if (Math::WorldToScreen(bulkheadPoints.back(), bulkheadEnd))
+        if (ProjectNavPoint(projection, bulkheadPoints.back(), bulkheadEnd))
         {
             draw->AddCircle(bulkheadEnd, 7.0f, bulkheadColor, 12, 2.0f);
             ImGui::PushFont(G::espFont);
