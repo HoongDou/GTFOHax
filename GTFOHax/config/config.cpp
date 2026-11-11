@@ -252,10 +252,10 @@ void Config::Save()
             {"WatermarkCorner", G::watermarkCorner},
             {"WorldStackEnabled", G::worldStackEnabled},
             {"WorldNearRadius", G::worldNearRadius},
-            {"WorldLabelGap", G::worldLabelGap},
-            {"WorldLabelAlignPx", G::worldLabelAlignPx},
-            {"WorldLabelAlign", G::worldLabelAlign},
-            {"NavAssistantEnabled", G::navAssistantEnabled},
+            {"WorldLabelGap", G::worldLabelGap},
+            {"WorldLabelAlignPx", G::worldLabelAlignPx},
+            {"WorldLabelAlign", G::worldLabelAlign},
+            {"NavAssistantEnabled", G::navAssistantEnabled},
             {"NavUpdateIntervalMs", G::navUpdateIntervalMs},
 
 
@@ -330,10 +330,10 @@ void Config::Load()
         JSON_GET("WatermarkCorner", G::watermarkCorner);
         JSON_GET("WorldStackEnabled", G::worldStackEnabled);
         JSON_GET("WorldNearRadius", G::worldNearRadius);
-        JSON_GET("WorldLabelGap", G::worldLabelGap);
-        JSON_GET("WorldLabelAlignPx", G::worldLabelAlignPx);
-        JSON_GET("WorldLabelAlign", G::worldLabelAlign);
-        JSON_GET("NavAssistantEnabled", G::navAssistantEnabled);
+        JSON_GET("WorldLabelGap", G::worldLabelGap);
+        JSON_GET("WorldLabelAlignPx", G::worldLabelAlignPx);
+        JSON_GET("WorldLabelAlign", G::worldLabelAlign);
+        JSON_GET("NavAssistantEnabled", G::navAssistantEnabled);
         JSON_GET("NavUpdateIntervalMs", G::navUpdateIntervalMs);
 
 

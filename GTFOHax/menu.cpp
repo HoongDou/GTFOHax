@@ -1936,7 +1936,7 @@ void RenderESP()
 
     }
 
-    RenderNavPath();
+    RenderNavPath();
     RenderNavAssistant();
 
     // ESP Diagnostic: one line every 2s listing every world list size. Toggle it in Misc; it is the
