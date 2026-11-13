@@ -1,0 +1,27 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const source=fs.readFileSync(new URL('../../GTFOHax/hacks/esp.cpp',import.meta.url),'utf8').replaceAll('\r','');
+const resolver=source.slice(source.indexOf('static bool ResolveNearbyBulkhead('),source.indexOf('    void UpdateNavPath()'));
+assert(resolver.includes('if (chooseAction)'));
+assert(resolver.includes('chooseAction=!open && static_cast<int>'));
+assert(resolver.includes('true,nullptr,true)'));
+assert(resolver.includes('carriedKey=true;'));
+assert(resolver.includes('GetLocatorBeaconPosition') || resolver.includes('get_LocatorBeaconPosition'));
+assert(resolver.includes('carriedKey?-1:0'));
+const gate=source.slice(source.indexOf('    static bool IsLockedBulkheadPortal(void* portal)\n'),source.indexOf('    static int DoorStatusOf(void* portal, bool& breakable)\n'));
+assert(gate.includes('status == 9 || status == 10 || status == 11 || status == 16'));
+assert(!gate.includes('DoorStatusIsPassable(status)'));
+const scan=source.slice(source.indexOf('    void UpdateWorldScan()'));
+assert(scan.includes('generatorRetries=60'));
+assert(scan.includes('ScanWorldType(9,recovery)'));
+assert(scan.includes('ScanWorldType(10,recovery)'));
+assert(scan.includes('if(!coresMissing && !clustersMissing) generatorRetries=0'));
+assert(scan.includes('clustersMissing?ScanWorldType(9,recovery)'));
+assert(scan.includes('coresMissing?ScanWorldType(10,recovery)'));
+// Scenario contract: a carried key outranks a ground key, but unreachable DCs never enter ranking.
+const select=items=>items.filter(x=>x.reachable).sort((a,b)=>Number(b.carried)-Number(a.carried)||a.cost-b.cost)[0]?.id;
+assert.equal(select([{id:'blocked',reachable:false,carried:true,cost:1},{id:'valid',reachable:true,carried:true,cost:30}]),'valid');
+assert.equal(select([{id:'far',reachable:true,carried:true,cost:30},{id:'near',reachable:true,carried:true,cost:10}]),'near');
+assert.equal(select([{id:'ground',reachable:true,carried:false,cost:1},{id:'insert',reachable:true,carried:true,cost:10}]),'insert');
+assert.equal(select([{id:'blocked',reachable:false,carried:true,cost:1}]),undefined);
+console.log('PASS: DC action re-ranking, carried-key priority, Bulkhead closed-state barrier and bounded generator recovery; static/spec evidence only.');

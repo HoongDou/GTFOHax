@@ -682,7 +682,7 @@ namespace ESP
         static void* historyPlayer = nullptr;
         static auto historyDimension = dimension;
         if (historyPlayer != G::localPlayer || historyDimension != dimension)
-        { navTargetHistory.clear(); navManualTarget = 0; historyPlayer = G::localPlayer; historyDimension = dimension; }
+        { navTargetHistory.clear(); navManualTarget = 0; branchManualTargets={}; historyPlayer = G::localPlayer; historyDimension = dimension; }
         for (const auto& t : targets)
         {
             if (!t.identity || (!t.mainObjective && !t.generatorTarget)) continue;
@@ -976,7 +976,7 @@ namespace ESP
         if (!locks)
             locks = FieldPtrOf(door, "m_locks");
         return locks && FieldPtrOf(locks, "m_bulkheadDCNeeded") != nullptr
-            && !DoorStatusIsPassable(status);
+            && !(status == 9 || status == 10 || status == 11 || status == 16);
     }
 
     static int DoorStatusOf(void* portal, bool& breakable)
@@ -1982,6 +1982,9 @@ namespace ESP
     std::string bulkheadPathLabel;
     float bulkheadPathLength = 0.0f;
     int navBranchLayer = 1;
+    bool navParallelBranches = true;
+    std::array<BranchRouteDisplay, 2> branchRoutes;
+    std::array<uintptr_t, 2> branchManualTargets{};
     std::vector<app::Vector3> navPrepPathPoints;
     std::string navPrepPathLabel;
     float navPrepPathLength = 0.0f;
@@ -1990,24 +1993,25 @@ namespace ESP
     // Opportunistic DC tasks never preempt a prerequisite of the selected OBJ.
     static bool ResolveNearbyBulkhead(app::eDimensionIndex__Enum dimension, app::AIG_CourseNode* from,
         app::LG_BulkheadDoorController_Core*& active, const std::vector<NavTarget>& targets,
-        std::vector<app::Vector3>& points, std::string& label, PrepRequirement& branchRequirement)
+        std::vector<app::Vector3>& points, std::string& label, PrepRequirement& branchRequirement,
+        int layer, bool& objectiveRoute)
     {
+        objectiveRoute = false;
+        if (layer < 1 || layer > 2) return false;
         const auto playerPos = G::localPlayer->fields._.m_position;
-        const int layer = navBranchLayer;
         struct RootContext {
             void* player=nullptr; int layer=-1; app::eDimensionIndex__Enum dimension{};
             app::LG_BulkheadDoorController_Core* controller=nullptr;
-            uintptr_t identity=0; int chain=-1; bool observed=false; NavTarget last;
+            uintptr_t identity=0, manual=0; int chain=-1; bool observed=false; NavTarget last;
         };
-        static RootContext root;
-        static std::unordered_set<uintptr_t> retiredControllers;
+        static std::array<RootContext, 2> roots;
+        auto& root = roots[layer - 1];
         if(root.player!=G::localPlayer || root.layer!=layer || root.dimension!=dimension)
         {
             root={};
             root.player=G::localPlayer;
             root.layer=layer;
             root.dimension=dimension;
-            retiredControllers.clear();
         }
         root.controller=active;
         if (layer < 1 || layer > 2) return false;
@@ -2019,82 +2023,8 @@ namespace ESP
             return door;
         };
         if (active && (!IsUnityObjectAlive(active) || !connectedDoor(active))) active = nullptr;
-        if (active)
-        {
-            auto activeDoor = connectedDoor(active);
-            uint8_t activeDoorStatus = 0;
-            const bool activeOpen = activeDoor
-                && FieldByteOf(activeDoor, "<LastStatus>k__BackingField", activeDoorStatus)
-                && (activeDoorStatus == 9 || activeDoorStatus == 10 || activeDoorStatus == 11 || activeDoorStatus == 16);
-            auto zone = reinterpret_cast<app::LG_Zone*>(FieldPtrOf(from, "m_zone"));
-            auto playerLayer = zone ? zone->fields.m_layer : nullptr;
-            const bool insideBranch = playerLayer && static_cast<int>(playerLayer->fields.m_type) == layer;
-            if (activeOpen && insideBranch)
-            {
-                retiredControllers.insert(reinterpret_cast<uintptr_t>(active));
-                active = nullptr;
-            }
-        }
-        // Keep the chosen branch controller through key consumption, scan and door entry.
-        if (!active)
-        {
-            std::lock_guard<std::mutex> lock(G::worldBulkheadMtx);
-            app::LG_BulkheadDoorController_Core* best=nullptr;
-            int bestClass=3;float bestCost=FLT_MAX;
-            int seen=0,connected=0,keyMissing=0,nodeMissing=0,noRoute=0;
-            std::string rejected;
-            for(auto& dc:worldBulkheadDCs)
-            {
-                ++seen;
-                const auto controllerId = reinterpret_cast<uintptr_t>(dc.bulkheadDC);
-                if (retiredControllers.count(controllerId)) continue;
-                if(!dc.alive()||!connectedDoor(dc.bulkheadDC)||!dc.bulkheadDC->fields.m_stateReplicator)continue;
-                ++connected;
-                auto node=app::LG_BulkheadDoorController_Core_get_SpawnNode(dc.bulkheadDC,NULL);
-                // A DC may be beyond a locked Bulkhead while its key is already reachable.
-                // Resolve the next action before testing its dimension and path.
-                dc.update();auto position=dc.position;
-                auto linkedDoor=connectedDoor(dc.bulkheadDC);
-                uint8_t linkedStatus=0;
-                const bool alreadyOpen=FieldByteOf(linkedDoor,"<LastStatus>k__BackingField",linkedStatus)
-                    && (linkedStatus==9||linkedStatus==10||linkedStatus==11||linkedStatus==16);
-                auto state=static_cast<int>(dc.bulkheadDC->fields.m_stateReplicator->fields.m_currentState.status);
-                if(state==2 && !alreadyOpen) {
-                    auto interaction=dc.bulkheadDC->fields.m_intUseKeyItem;if(!interaction)continue;
-                    auto keyId=static_cast<uint32_t>(FieldIntOf(interaction,"m_keyItemDatablockId"));
-                    std::string name;
-                    app::AIG_CourseNode* keyNode=nullptr;
-                    const auto key=FindWorldKeyById(keyId,position,name,&keyNode);
-                    rejected += " [dc="+std::to_string(reinterpret_cast<uintptr_t>(dc.bulkheadDC))+" keyId="+std::to_string(keyId)+" "+name+"]";
-                    if(key==KeyLocation::NotObserved){++keyMissing;continue;}
-                    if(key==KeyLocation::OnGround) {
-                        node=keyNode;
-                        for(float radius:{2.0f,4.0f,8.0f})
-                        {
-                            if(node)break;
-                            if(app::AIG_CourseNode_TryGetCourseNode(dimension,position,radius,&node,NULL)&&node)break;
-                        }
-                        if(!node){++nodeMissing;continue;}
-                    } else position=dc.position;
-                }
-                if(!node || FieldPtrOf(node,"m_dimension")!=FieldPtrOf(from,"m_dimension")){++nodeMissing;continue;}
-                std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=alreadyOpen?-1:0;
-                if(!FindCoursePath(from,node,chain,cost,nullptr,nullptr,true,nullptr,true)){++noRoute;continue;}
-                std::vector<app::Vector3> walk{playerPos};
-                if(category<=0 && AppendWalkPath(playerPos,position,walk)) cost=WalkPolylineLength(walk);
-                else cost+=Distance3(position,app::AIG_CourseNode_get_Position(node,NULL));
-                if(category<bestClass||(category==bestClass&&cost<bestCost))
-                {best=dc.bulkheadDC;bestClass=category;bestCost=cost;}
-            }
-            active=best;
-            root.controller=active;
-            static ULONGLONG lastDiagnostic=0;
-            if(!best && GetTickCount64()-lastDiagnostic>5000){
-                lastDiagnostic=GetTickCount64();
-                il2cppi_log_write("BranchReject: seen="+std::to_string(seen)+" linked="+std::to_string(connected)
-                    +" keyMissing="+std::to_string(keyMissing)+" nodeMissing="+std::to_string(nodeMissing)+" routeBlocked="+std::to_string(noRoute)+rejected);
-            }
-        }
+        // Retain the entrance DC as task context after activation. It must not be
+        // discarded before its associated objective can be resolved.
         auto routeTo = [&](const app::Vector3& position, app::AIG_CourseNode* node, const std::string& name, bool objectivePlan=false) {
             if (!node)
                 for (float sample:{2.0f,4.0f,8.0f})
@@ -2104,7 +2034,7 @@ namespace ESP
             if(!FindCoursePath(from,node,chain,cost,&portals,nullptr,false,nullptr,!objectivePlan))
             {label=objectivePlan?"Branch: root objective blocked / route unknown":"Branch: no reachable key/DC route";return false;}
             std::vector<app::Vector3> next{G::localPlayer->fields._.m_position};
-            
+
             for(size_t i=1;i<chain.size();++i) {
                 app::Vector3 point;
                 if(!FieldBoolOf(portals[i],"m_hasPosition")||!FieldVector3Of(portals[i],"m_position",point))
@@ -2121,32 +2051,133 @@ namespace ESP
             points=std::move(next);label=name+(complete?"":" [course segments: local path unverified]");
             return points.size()>=2;
         };
-        if (!active) {label="Branch: no eligible next action for L"+std::to_string(layer);return false;}
-        auto door=connectedDoor(active);
-        if(!door||!IsUnityObjectAlive(door)) return false;
-        uint8_t doorStatus=0;
-        const bool open=FieldByteOf(door,"<LastStatus>k__BackingField",doorStatus)
-            && (doorStatus==9||doorStatus==10||doorStatus==11||doorStatus==16);
-        if (open)
+        // Key reachability never proves DC reachability. Re-rank all waiting DCs
+        // on every branch refresh, including the transition to carried/team inventory.
+        // Once insertion starts, retain the controller for scan/entrance/objective context.
+        bool chooseAction = !active;
+        if (active && active->fields.m_stateReplicator) {
+            uint8_t status=0;
+            const bool open=FieldByteOf(connectedDoor(active),"<LastStatus>k__BackingField",status)
+                && (status==9 || status==10 || status==11 || status==16);
+            chooseAction=!open && static_cast<int>(active->fields.m_stateReplicator->fields.m_currentState.status)==2;
+        }
+        if (chooseAction)
         {
-            static app::LG_SecurityDoor* visitedDoor=nullptr;
-            auto zone=reinterpret_cast<app::LG_Zone*>(FieldPtrOf(from,"m_zone"));
-            auto playerLayer=zone?zone->fields.m_layer:nullptr;
-            const bool insideBranch=playerLayer && static_cast<int>(playerLayer->fields.m_type)==layer;
-            if(insideBranch)visitedDoor=door;
-            if(visitedDoor!=door && door->fields.m_bioScanAlign) {
-                const auto doorPos=app::Transform_get_position(door->fields.m_bioScanAlign,NULL);
-                if(Distance3(playerPos,doorPos)>3.0f)
-                    return routeTo(doorPos,nullptr,"Branch: unlocked Bulkhead door");
-                visitedDoor=door;
+            std::lock_guard<std::mutex> lock(G::worldBulkheadMtx);
+            app::LG_BulkheadDoorController_Core* best=nullptr;
+            int bestClass=3;float bestCost=FLT_MAX;
+            int seen=0,connected=0,keyMissing=0,nodeMissing=0,noRoute=0;
+            std::string rejected;
+            for(auto& dc:worldBulkheadDCs)
+            {
+                ++seen;
+                if(!dc.alive()||!connectedDoor(dc.bulkheadDC)||!dc.bulkheadDC->fields.m_stateReplicator)continue;
+                ++connected;
+                auto node=app::LG_BulkheadDoorController_Core_get_SpawnNode(dc.bulkheadDC,NULL);
+                // A DC may be beyond a locked Bulkhead while its key is already reachable.
+                // Resolve the next action before testing its dimension and path.
+                dc.update();auto position=dc.position;
+                auto linkedDoor=connectedDoor(dc.bulkheadDC);
+                uint8_t linkedStatus=0;
+                const bool alreadyOpen=FieldByteOf(linkedDoor,"<LastStatus>k__BackingField",linkedStatus)
+                    && (linkedStatus==9||linkedStatus==10||linkedStatus==11||linkedStatus==16);
+                auto state=static_cast<int>(dc.bulkheadDC->fields.m_stateReplicator->fields.m_currentState.status);
+                // Do not let an old unlocked entrance outrank a pending insertion action.
+                if (active && alreadyOpen) continue;
+                bool carriedKey=false;
+                if(state==2 && !alreadyOpen) {
+                    auto interaction=dc.bulkheadDC->fields.m_intUseKeyItem;if(!interaction)continue;
+                    auto keyId=static_cast<uint32_t>(FieldIntOf(interaction,"m_keyItemDatablockId"));
+                    std::string name;
+                    app::AIG_CourseNode* keyNode=nullptr;
+                    const auto key=FindWorldKeyById(keyId,position,name,&keyNode);
+                    rejected += " [dc="+std::to_string(reinterpret_cast<uintptr_t>(dc.bulkheadDC))+" keyId="+std::to_string(keyId)+" "+name+"]";
+                    if(key==KeyLocation::NotObserved){++keyMissing;continue;}
+                    if(key==KeyLocation::OnGround) {
+                        node=keyNode;
+                        for(float radius:{2.0f,4.0f,8.0f})
+                        {
+                            if(node)break;
+                            if(app::AIG_CourseNode_TryGetCourseNode(dimension,position,radius,&node,NULL)&&node)break;
+                        }
+                        if(!node){++nodeMissing;continue;}
+                    } else {
+                        carriedKey=true;
+                        auto terminal=reinterpret_cast<app::LG_GenericTerminalItem*>(dc.bulkheadDC->fields.m_terminalItem);
+                        if(!terminal || !IsUnityObjectAlive(terminal)) {++nodeMissing;continue;}
+                        position=app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminal,NULL);
+                    }
+                }
+                if(!node || FieldPtrOf(node,"m_dimension")!=FieldPtrOf(from,"m_dimension")){++nodeMissing;continue;}
+                std::vector<app::AIG_CourseNode*> chain;float cost=0;int category=alreadyOpen?-2:carriedKey?-1:0;
+                if(!FindCoursePath(from,node,chain,cost,nullptr,nullptr,true,nullptr,true)){++noRoute;continue;}
+                std::vector<app::Vector3> walk{playerPos};
+                if(category<=0 && AppendWalkPath(playerPos,position,walk)) cost=WalkPolylineLength(walk);
+                else cost+=Distance3(position,app::AIG_CourseNode_get_Position(node,NULL));
+                if(category<bestClass||(category==bestClass&&cost<bestCost))
+                {best=dc.bulkheadDC;bestClass=category;bestCost=cost;}
             }
+            active=best;
+            root.controller=active;
+            static ULONGLONG lastDiagnostic=0;
+            if(!best && GetTickCount64()-lastDiagnostic>5000){
+                lastDiagnostic=GetTickCount64();
+                il2cppi_log_write("BranchReject: seen="+std::to_string(seen)+" linked="+std::to_string(connected)
+                    +" keyMissing="+std::to_string(keyMissing)+" nodeMissing="+std::to_string(nodeMissing)+" routeBlocked="+std::to_string(noRoute)+rejected);
+            }
+        }
+        bool entranceUnlocked=false;
+        if(active) {
+            uint8_t entranceStatus=0;
+            auto entrance=connectedDoor(active);
+            entranceUnlocked=entrance && IsUnityObjectAlive(entrance)
+                && FieldByteOf(entrance,"<LastStatus>k__BackingField",entranceStatus)
+                && (entranceStatus==9 || entranceStatus==10 || entranceStatus==11 || entranceStatus==16);
+        }
+        // Auto follows key -> DC -> scan -> unlocked entrance -> objective.
+        // Manual selections preserve the existing ability to inspect a selected target.
+        std::string managerLog;
+        auto managerClass = FindGameClass("WardenObjectiveManager", managerLog);
+        auto statics = managerClass ? reinterpret_cast<app::WardenObjectiveManager__StaticFields*>(managerClass->static_fields) : nullptr;
+        auto manager = statics ? statics->Current : nullptr;
+        int layerStatus = -1;
+        if (manager && manager->fields.m_stateReplicator) {
+            const auto& state = manager->fields.m_stateReplicator->fields.m_currentState;
+            layerStatus = layer == 1 ? static_cast<int>(state.second_status) : static_cast<int>(state.third_status);
+        }
+        if (G::espDiagnostic && active && active->fields.m_stateReplicator) {
+            uint8_t doorState=0;
+            auto door=connectedDoor(active);
+            const bool known=door && FieldByteOf(door,"<LastStatus>k__BackingField",doorState);
+            const auto state="layer="+std::to_string(layer)+" dc="+std::to_string(reinterpret_cast<uintptr_t>(active))
+                +" dcStatus="+std::to_string(static_cast<int>(active->fields.m_stateReplicator->fields.m_currentState.status))
+                +" door="+std::to_string(reinterpret_cast<uintptr_t>(door))+" doorStatus="+(known?std::to_string(doorState):"unknown")
+                +" objectiveStatus="+std::to_string(layerStatus);
+            static std::array<std::string,2> previous;
+            if(previous[layer-1]!=state) {previous[layer-1]=state;il2cppi_log_write("BulkheadState: "+state);}
+        }
+        if (entranceUnlocked && !branchManualTargets[layer - 1]) {
+            auto zone=reinterpret_cast<app::LG_Zone*>(FieldPtrOf(from,"m_zone"));
+            auto currentLayer=zone?zone->fields.m_layer:nullptr;
+            const bool inside=currentLayer && static_cast<int>(currentLayer->fields.m_type)==layer;
+            auto entrance=connectedDoor(active);
+            if(!inside && entrance->fields.m_bioScanAlign && IsUnityObjectAlive(entrance->fields.m_bioScanAlign)) {
+                const auto position=app::Transform_get_position(entrance->fields.m_bioScanAlign,NULL);
+                if(Distance3(playerPos,position)>3.0f)
+                    return routeTo(position,nullptr,"Branch: unlocked Bulkhead door");
+            }
+        }
+        if (branchManualTargets[layer - 1] || entranceUnlocked)
+        {
             const int currentChain=app::WardenObjectiveManager_GetCurrentChainIndex(static_cast<app::LG_LayerType__Enum>(layer),NULL);
             if(root.chain!=currentChain) {root.identity=0;root.observed=false;root.chain=currentChain;}
+            const uintptr_t manual = branchManualTargets[layer - 1];
+            if (root.manual != manual) { root.identity=0; root.observed=false; root.manual=manual; }
             const NavTarget* best=nullptr;
             bool completed=false,missingNode=false;
             for(const auto& t:targets) {
-                if(t.identity!=root.identity || t.layer!=layer || t.chain!=currentChain)continue;
-                if(t.solved || t.held){completed=true;root.identity=0;root.observed=false;break;}
+                if(t.identity!=(manual ? manual : root.identity) || t.layer!=layer || (!manual && t.chain!=currentChain))continue;
+                if(!manual && (t.solved || t.held)){completed=true;root.identity=0;root.observed=false;break;}
                 best=&t;break;
             }
             if(root.identity && !best) {
@@ -2155,7 +2186,7 @@ namespace ESP
                 return false; // Do not reinterpret lost data as completion or use a stale scene pointer.
             }
             float bestCost=FLT_MAX;int bestClass=3;
-            if(!best) for(const auto& t:targets) {
+            if(!best && !manual) for(const auto& t:targets) {
                 if(t.layer!=layer || t.chain!=currentChain || t.solved || t.held
                     || (!t.mainObjective && !t.generatorTarget))continue;
                 if(!t.node){missingNode=true;continue;}
@@ -2177,10 +2208,23 @@ namespace ESP
             if(!best->node || FieldPtrOf(best->node,"m_dimension")!=FieldPtrOf(from,"m_dimension"))
             {label="Branch: root objective node unavailable in this dimension";return false;}
             root.identity=best->identity;root.observed=true;root.last=*best;
+            objectiveRoute=true;
             const bool ok=routeTo(best->position,best->node,"Branch L"+std::to_string(layer)
-                +" #"+std::to_string(best->chain)+" "+best->label,true);
+                +" #"+std::to_string(best->chain)+" "+best->label+(best->solved?" [DONE]":""),true);
             if(branchRequirement.portal) label+=" [waiting for route prerequisite]";
             return ok;
+        }
+        if (!active) {label="Branch: no eligible next action for L"+std::to_string(layer);return false;}
+        auto door=connectedDoor(active);
+        if(!door || !IsUnityObjectAlive(door)) return false;
+        uint8_t doorStatus=0;
+        if(FieldByteOf(door,"<LastStatus>k__BackingField",doorStatus)
+            && (doorStatus==9 || doorStatus==10 || doorStatus==11 || doorStatus==16)) {
+            if(door->fields.m_bioScanAlign && IsUnityObjectAlive(door->fields.m_bioScanAlign))
+                return routeTo(app::Transform_get_position(door->fields.m_bioScanAlign,NULL),nullptr,
+                    "Branch: unlocked Bulkhead door");
+            label="Branch: entrance unlocked; waiting for objective state";
+            return false;
         }
         auto replicator=active->fields.m_stateReplicator;
         if(!replicator)return false;
@@ -2241,12 +2285,7 @@ namespace ESP
         static ULONGLONG prepPoll = 0;
         static ULONGLONG prepFingerprint = 0;
         static ULONGLONG prepAttempt = 0;
-        static app::LG_BulkheadDoorController_Core* optionalDC = nullptr;
         static ULONGLONG optionalPoll = 0;
-        static int previousBranchLayer = -1;
-        static std::vector<app::Vector3> branchPoints;
-        static std::string branchLabel;
-        static PrepRequirement branchRequirement;
         const bool dimensionChanged = dimension != lastDimension || owner != G::localPlayer
             || selectedLayer != navSelectedLayer;
         selectedLayer = navSelectedLayer;
@@ -2287,7 +2326,7 @@ namespace ESP
             mainPoints.clear(); prepPoints.clear();
             alarmInfo.clear();
             doors = locked = 0;
-            if (dimensionChanged) { mainLabel.clear(); prepLabel.clear(); optionalDC = nullptr; branchPoints.clear(); branchLabel.clear(); branchRequirement={}; }
+            if (dimensionChanged) { mainLabel.clear(); prepLabel.clear(); }
         }
         if (rebuild && playerNode)
         {
@@ -2450,35 +2489,53 @@ namespace ESP
                 prepPoints = std::move(next); prepLabel = label;
                 prepFingerprint = fingerprint;
             }
-            else if (!requirement.portal && !branchRequirement.portal) { prepPoints.clear(); prepLabel.clear(); }
+            else if (!requirement.portal) { prepPoints.clear(); prepLabel.clear(); }
         }
-        if (previousBranchLayer != navBranchLayer)
-        {previousBranchLayer=navBranchLayer;optionalDC=nullptr;optionalPoll=0;branchPoints.clear();branchRequirement={};}
+        static std::array<app::LG_BulkheadDoorController_Core*, 2> branchDCs{};
+        static std::array<BranchRouteDisplay, 2> branchPlans;
+        static void* branchPlayer = nullptr;
+        static auto branchDimension = dimension;
+        const bool resetBranches = branchPlayer != G::localPlayer || branchDimension != dimension;
+        if (resetBranches) {
+            branchPlayer=G::localPlayer; branchDimension=dimension;
+            branchDCs={}; branchPlans={}; optionalPoll=0;
+        }
         if (playerNode && now - optionalPoll >= (std::max)(interval,static_cast<ULONGLONG>(500)))
         {
             optionalPoll=now;
-            std::vector<app::Vector3> next;std::string label;PrepRequirement nextRequirement;
-            ResolveNearbyBulkhead(dimension,playerNode,optionalDC,targets,next,label,nextRequirement);
-            branchPoints=std::move(next);branchLabel=label;branchRequirement=nextRequirement;
-            if (!requirement.portal && branchRequirement.portal) {
-                std::unordered_set<void*> visiting;std::vector<app::Vector3> prep;std::string name;
-                prepHasCoarseSegments=false;
-                const bool resolved=ResolvePrep(dimension,playerNode,branchRequirement,targets,prep,name,visiting);
-                prepPoints=std::move(prep);prepLabel="Branch PREP: "+name;
-                if(prepHasCoarseSegments && !prepPoints.empty())prepLabel+=" [course segments: local path unverified]";
-                static std::string lastBranchPrep;
-                const auto diagnostic=prepLabel+" ok="+std::to_string(resolved)+" points="+std::to_string(prepPoints.size())
-                    +" portal="+std::to_string(reinterpret_cast<uintptr_t>(branchRequirement.portal))
-                    +" controller="+std::to_string(reinterpret_cast<uintptr_t>(branchRequirement.controller))+" key="+std::to_string(branchRequirement.key);
-                if(diagnostic!=lastBranchPrep){lastBranchPrep=diagnostic;il2cppi_log_write(diagnostic);}
+            for (int layer=1; layer<=2; ++layer) {
+                auto& plan=branchPlans[layer-1];
+                plan={};
+                if (!navParallelBranches && navBranchLayer!=layer) continue;
+                PrepRequirement nextRequirement{};
+                auto branchTargets=targets;
+                {
+                    std::lock_guard<std::mutex> lock(G::navMtx);
+                    for(const auto& t:navTargetHistory)
+                        if(t.layer==layer && t.identity==branchManualTargets[layer-1]
+                            && std::none_of(branchTargets.begin(),branchTargets.end(),[&](const NavTarget& live){return live.identity==t.identity;}))
+                            branchTargets.push_back(t);
+                }
+                ResolveNearbyBulkhead(dimension,playerNode,branchDCs[layer-1],branchTargets,
+                    plan.points,plan.label,nextRequirement,layer,plan.objective);
+                if (nextRequirement.portal) {
+                    std::unordered_set<void*> visiting;
+                    prepHasCoarseSegments=false;
+                    ResolvePrep(dimension,playerNode,nextRequirement,targets,plan.prepPoints,plan.prepLabel,visiting);
+                    if(prepHasCoarseSegments && !plan.prepPoints.empty()) plan.prepLabel+=" [course segments: local path unverified]";
+                }
+                static std::array<std::string,2> lastDecision;
+                const auto decision="layer="+std::to_string(layer)+" objective="+std::to_string(plan.objective)
+                    +" target="+plan.label+" prep="+plan.prepLabel+" dc="+std::to_string(reinterpret_cast<uintptr_t>(branchDCs[layer-1]));
+                if(lastDecision[layer-1]!=decision) {
+                    lastDecision[layer-1]=decision;
+                    il2cppi_log_write("RouteDecision: "+decision);
+                }
             }
-            static std::string lastBranchState;
-            const auto state=branchLabel+" dc="+std::to_string(reinterpret_cast<uintptr_t>(optionalDC))+" layer="+std::to_string(navBranchLayer);
-            if(state!=lastBranchState){lastBranchState=state;il2cppi_log_write("BranchNav: "+state);}
         }
         if (!playerNode && now - validPathStamp > 750)
         {
-            mainPoints.clear(); prepPoints.clear(); branchPoints.clear();
+            mainPoints.clear(); prepPoints.clear(); branchPlans={};
         }
         auto advance = [&](std::vector<app::Vector3>& points) {
             if (points.empty()) return 0.0f;
@@ -2498,12 +2555,19 @@ namespace ESP
         }
 
         const float length = advance(mainPoints), prepLength = advance(prepPoints);
-        const float branchLength=advance(branchPoints);
+        for(auto& plan:branchPlans) {
+            plan.length=advance(plan.points);
+            plan.prepLength=advance(plan.prepPoints);
+        }
         std::lock_guard<std::mutex> lock(G::navMtx);
-        navPathPoints = mainPoints; navPathLabel = mainLabel + (coarseSegments ? " [course segments: local path unverified]" : "") + (alarmInfo.empty() ? "" : " [" + alarmInfo + "]"); navPathLength = length;
+        const auto selectedState=std::find_if(targets.begin(),targets.end(),[&](const NavTarget& t){return t.identity==mainIdentity;});
+        const bool selectedDone=navManualTarget && selectedState!=targets.end() && selectedState->solved;
+        navPathPoints = mainPoints; navPathLabel = mainLabel + (selectedDone ? " [DONE]" : "") + (coarseSegments ? " [course segments: local path unverified]" : "") + (alarmInfo.empty() ? "" : " [" + alarmInfo + "]"); navPathLength = length;
         navPathDoors = doors; navPathLockedDoors = locked;
         navPrepPathPoints = prepPoints; navPrepPathLabel = prepLabel; navPrepPathLength = prepLength;
-        bulkheadPathPoints=branchPoints;bulkheadPathLabel=branchLabel;bulkheadPathLength=branchLength;
+        branchRoutes=branchPlans;
+        // Legacy display slot is retired: the renderer consumes the two independent plans.
+        bulkheadPathPoints.clear(); bulkheadPathLabel.clear(); bulkheadPathLength=0;
     }
 
     static void CollectDataBlock(void* block, int layer, int chain, bool chained, std::vector<ObjectiveInfo>& out)
@@ -2544,6 +2608,52 @@ namespace ESP
 
                 if (manager)
                 {
+                    if(G::espDiagnostic) {
+                        auto typed=reinterpret_cast<app::WardenObjectiveManager*>(manager);
+                        std::string summary;
+                        for(int layer=0;layer<3;++layer) {
+                            const auto kind=static_cast<app::LG_LayerType__Enum>(layer);
+                            summary+=" [L"+std::to_string(layer)+" current="+std::to_string(app::WardenObjectiveManager_GetCurrentChainIndex(kind,NULL))
+                                +" count="+std::to_string(app::WardenObjectiveManager_GetWardenObjectiveCountForLayer(kind,NULL))
+                                +" last="+std::to_string(app::WardenObjectiveManager_GetLastChainIndex(kind,NULL));
+                            if(typed->fields.m_stateReplicator) {
+                                const auto& st=typed->fields.m_stateReplicator->fields.m_currentState;
+                                summary+=" status="+std::to_string(layer==0?static_cast<int>(st.main_status):layer==1?static_cast<int>(st.second_status):static_cast<int>(st.third_status));
+                                summary+=" sub="+std::to_string(layer==0?static_cast<int>(st.main_subObj):layer==1?static_cast<int>(st.second_subObj):static_cast<int>(st.third_subObj));
+                            }
+                            summary+="]";
+                        }
+                        static std::string previousState;
+                        if(previousState!=summary) {previousState=summary;il2cppi_log_write("ObjectiveState:"+summary);}
+                        std::string catalog;
+                        ForEachDictEntry(FieldPtrOf(manager,"m_chainedWardenObjectives"),[&](uint8_t* entry) {
+                            const int layer=entry[8]; auto list=*reinterpret_cast<void**>(entry+16);
+                            for(int i=0;i<ListSizeOf(list)&&i<64;++i) {
+                                auto data=ListItemOf(list,i);
+                                catalog+=" [L"+std::to_string(layer)+" #"+std::to_string(i)
+                                    +" id="+std::to_string(FieldIntOf(data,"persistentID"))
+                                    +" type="+std::to_string(FieldIntOf(data,"<Type>k__BackingField"))+"]";
+                            }
+                        });
+                        static std::string previousCatalog;
+                        if(catalog!=previousCatalog) {previousCatalog=catalog;il2cppi_log_write("ObjectiveCatalog:"+catalog);}
+                        auto progression=FieldPtrOf(manager,"<ProgressionObjectiveManager>k__BackingField");
+                        auto list=FieldPtrOf(progression,"m_allProgressionObjectives");
+                        std::string stages;
+                        for(int i=0;i<ListSizeOf(list)&&i<256;++i) {
+                            auto item=ListItemOf(list,i);if(!item)continue;
+                            auto klass=il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(item));
+                            const char* name=klass?il2cpp_class_get_name(klass):nullptr;
+                            stages+=" [type="+std::string(name?name:"unknown")+" sync="+std::to_string(FieldIntOf(item,"<SyncID>k__BackingField"))
+                                +" state="+std::to_string(FieldIntOf(item,"<CurrentStateIndex>k__BackingField"))
+                                +" started="+std::to_string(FieldBoolOf(item,"<IsStarted>k__BackingField"))
+                                +" finished="+std::to_string(FieldBoolOf(item,"<IsFinished>k__BackingField"))
+                                +" hidden="+std::to_string(FieldBoolOf(item,"<IsHidden>k__BackingField"))+"]";
+                        }
+                        static std::string previousStages;
+                        if(stages!=previousStages) {previousStages=stages;il2cppi_log_write("ProgressionState:"+stages);}
+                    }
+
                     ForEachDictEntry(FieldPtrOf(manager, "m_activeWardenObjectives"), [&](uint8_t* entry) {
                         const int layer = *reinterpret_cast<uint8_t*>(entry + 8);
                         CollectDataBlock(*reinterpret_cast<void**>(entry + 16), layer, -1, false, result);
@@ -2796,7 +2906,21 @@ namespace ESP
         static app::eDimensionIndex__Enum s_lastDimension = static_cast<app::eDimensionIndex__Enum>(-1);
         static ULONGLONG s_dueAt = 0;
         static bool s_pending = false;
+        static int generatorRetries = 0;
+        static ULONGLONG nextGeneratorScan = 0;
+        static bool wasInLevel = false;
 
+        if (app::GameStateManager_get_CurrentStateName(NULL) != app::eGameStateName__Enum::InLevel) {
+            wasInLevel=false;
+            return;
+        }
+        if (!wasInLevel) {
+            wasInLevel=true;
+            generatorRetries=60;
+            nextGeneratorScan=GetTickCount64()+2000;
+            s_pending=true;
+            s_dueAt=GetTickCount64()+1000;
+        }
         if (!G::localPlayer)
             return;
 
@@ -2807,8 +2931,27 @@ namespace ESP
             s_lastDimension = dimension;
             s_dueAt = GetTickCount64() + 1000;
             s_pending = true;
+            generatorRetries=60;
+            nextGeneratorScan=GetTickCount64()+2000;
         }
 
+        // Initial scans can run before generator spawn. Retry only the missing
+        // generator types after entering the level, bounded to 120 seconds.
+        if(generatorRetries>0 && GetTickCount64()>=nextGeneratorScan) {
+            bool coresMissing,clustersMissing;
+            {std::lock_guard<std::mutex> lock(G::worldGeneratorMtx);
+                coresMissing=worldGenerators.empty();clustersMissing=worldGeneratorClusters.empty();}
+            if(!coresMissing && !clustersMissing) generatorRetries=0;
+            else {
+                --generatorRetries;
+                nextGeneratorScan=GetTickCount64()+2000;
+                std::string recovery;
+                const int clusters=clustersMissing?ScanWorldType(9,recovery):-1;
+                const int cores=coresMissing?ScanWorldType(10,recovery):-1;
+                il2cppi_log_write("GeneratorRecovery: clusters="+std::to_string(clusters)+" cores="+std::to_string(cores)
+                    +" remaining="+std::to_string(generatorRetries));
+            }
+        }
         if (!s_pending || GetTickCount64() < s_dueAt)
             return;
 

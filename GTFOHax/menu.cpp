@@ -812,8 +812,9 @@ void RenderTabMisc()
         std::lock_guard<std::mutex> lock(G::navMtx);
         ImGui::TextUnformatted(ESP::fineNavigationStatus.c_str());
     }
-    ImGui::Combo("Navigation objective layer", &ESP::navSelectedLayer, "Main\0Secondary\0Overload\0");
-    ImGui::Combo("Purple branch layer", &ESP::navBranchLayer, "Off\0Secondary\0Overload\0");
+    ImGui::Combo("Navigation objective layer", &ESP::navSelectedLayer, "Main\0Secondary\0Additional\0");
+    ImGui::Checkbox("Parallel Secondary / Additional routes", &ESP::navParallelBranches);
+    ImGui::Combo("Purple branch layer", &ESP::navBranchLayer, "Off\0Secondary\0Additional\0");
     std::vector<ESP::NavTarget> objectiveChoices;
     uintptr_t selectedTarget = 0;
     {
@@ -823,7 +824,7 @@ void RenderTabMisc()
     }
     std::string selectedName = selectedTarget ? "Selected objective" : "Automatic";
     for (const auto& target : objectiveChoices)
-        if (target.identity == selectedTarget) selectedName = target.label;
+        if (target.identity == selectedTarget) selectedName = target.label + (target.solved ? " [DONE]" : "");
     if (ImGui::BeginCombo("Objective target", selectedName.c_str()))
     {
         if (ImGui::Selectable("Automatic", selectedTarget == 0))
@@ -839,6 +840,28 @@ void RenderTabMisc()
             }
         }
         ImGui::EndCombo();
+    }
+    for(int layer=1;layer<=2;++layer) {
+        uintptr_t selected=0;
+        { std::lock_guard<std::mutex> lock(G::navMtx); selected=ESP::branchManualTargets[layer-1]; }
+        std::string preview="Automatic";
+        for(const auto& t:objectiveChoices) if(t.layer==layer && t.identity==selected)
+            preview=t.label+(t.solved?" [DONE]":"");
+        const char* title=layer==1?"Secondary target":"Additional target";
+        if(ImGui::BeginCombo(title,preview.c_str())) {
+            if(ImGui::Selectable("Automatic",selected==0))
+                G::callbacks.push([layer] {ESP::branchManualTargets[layer-1]=0;});
+            for(const auto& t:objectiveChoices) {
+                if(t.layer!=layer) continue;
+                const auto text="L"+std::to_string(t.layer)+" #"+std::to_string(t.chain)+" "+t.label
+                    +(t.solved?" [DONE]":" [pending]")+"##"+std::to_string(t.identity);
+                if(ImGui::Selectable(text.c_str(),selected==t.identity)) {
+                    const auto id=t.identity;
+                    G::callbacks.push([layer,id] {ESP::branchManualTargets[layer-1]=id;});
+                }
+            }
+            ImGui::EndCombo();
+        }
     }
     ImGui::PushItemWidth(180.0f);
     ImGui::SliderInt("Nav refresh (ms, 0 = 100ms)##navinterval", &G::navUpdateIntervalMs, 0, 2000);
@@ -1730,19 +1753,14 @@ void RenderNavPath()
         prepLabel = ESP::navPrepPathLabel;
         prepLength = ESP::navPrepPathLength;
     }
-    // Tertiary route: optional bulkhead sideline path (purple)
-    std::vector<app::Vector3> bulkheadPoints;
-    std::string bulkheadLabel;
-    float bulkheadLength = 0.0f;
+    std::array<ESP::BranchRouteDisplay,2> branches;
     {
         std::lock_guard<std::mutex> lock(G::navMtx);
-        bulkheadPoints = ESP::bulkheadPathPoints;
-        bulkheadLabel = ESP::bulkheadPathLabel;
-        bulkheadLength = ESP::bulkheadPathLength;
+        branches=ESP::branchRoutes;
     }
-
-    if (points.size() < 2 && prepPoints.size() < 2 && bulkheadPoints.size() < 2)
-        return;
+    if (points.size()<2 && prepPoints.size()<2
+        && branches[0].points.size()<2 && branches[0].prepPoints.size()<2
+        && branches[1].points.size()<2 && branches[1].prepPoints.size()<2) return;
 
     const NavProjection projection = CaptureNavProjection();
     if (!projection.usable())
@@ -1795,23 +1813,26 @@ void RenderNavPath()
 
     }
 
-    if (!bulkheadLabel.empty() && bulkheadPoints.size() >= 2)
-    {
-        if (G::localPlayer)
-            bulkheadPoints.front() = G::localPlayer->fields._.m_position;
-
-        const ImU32 bulkheadColor = IM_COL32(180, 100, 255, 220); // Purple color
-        DrawNavRoute(draw, projection, bulkheadPoints, bulkheadColor);
-
-        ImVec2 bulkheadEnd;
-        if (ProjectNavPoint(projection, bulkheadPoints.back(), bulkheadEnd))
-        {
-            draw->AddCircle(bulkheadEnd, 7.0f, bulkheadColor, 12, 2.0f);
-            ImGui::PushFont(G::espFont);
-            RenderESPText(ImVec2(bulkheadEnd.x, bulkheadEnd.y + 12.0f), bulkheadColor, IM_COL32(0, 0, 0, 255),
-                bulkheadLabel + "  " + std::to_string(static_cast<int>(bulkheadLength)) + "m", true, false);
-            ImGui::PopFont();
-        }
+    for(size_t i=0;i<branches.size();++i) {
+        auto renderBranch=[&](std::vector<app::Vector3>& route,const std::string& text,float metres,ImU32 color) {
+            if(route.size()<2) return;
+            if(G::localPlayer) route.front()=G::localPlayer->fields._.m_position;
+            DrawNavRoute(draw,projection,route,color);
+            ImVec2 endpoint;
+            if(ProjectNavPoint(projection,route.back(),endpoint)) {
+                draw->AddCircle(endpoint,7.0f,color,12,2.0f);
+                ImGui::PushFont(G::espFont);
+                RenderESPText(ImVec2(endpoint.x,endpoint.y+12.0f),color,IM_COL32(0,0,0,255),
+                    text+"  "+std::to_string(static_cast<int>(llround(metres)))+"m",true,false);
+                ImGui::PopFont();
+            }
+        };
+        auto& branch=branches[i];
+        const std::string owner=i==0?"Secondary":"Additional";
+        renderBranch(branch.points,owner+": "+branch.label,branch.length,
+            i==0?IM_COL32(180,100,255,220):IM_COL32(255,100,180,220));
+        renderBranch(branch.prepPoints,owner+" PREP: "+branch.prepLabel,branch.prepLength,
+            i==0?IM_COL32(70,230,100,220):IM_COL32(170,255,170,220));
     }
 }
 

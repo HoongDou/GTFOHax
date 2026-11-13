@@ -524,6 +524,20 @@ namespace ESP
     extern std::vector<app::Vector3> navPrepPathPoints;
     extern std::string navPrepPathLabel;
     extern float navPrepPathLength;
+    // Published independently of the main orange PREP route; guarded by G::navMtx.
+    struct BranchRouteDisplay
+    {
+        std::vector<app::Vector3> points;
+        std::string label;
+        float length = 0.0f;
+        std::vector<app::Vector3> prepPoints;
+        std::string prepLabel;
+        float prepLength = 0.0f;
+        bool objective = false;
+    };
+    extern std::array<BranchRouteDisplay, 2> branchRoutes;
+    extern std::array<uintptr_t, 2> branchManualTargets;
+    extern bool navParallelBranches;
     extern int navBranchLayer;
     extern std::vector<app::Vector3> bulkheadPathPoints;
     extern std::string bulkheadPathLabel;

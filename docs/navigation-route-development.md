@@ -1,10 +1,30 @@
 # 导航路线多上下文开发文档
 
+## 当前修订：三层阶段恢复版（2026-11-14）
+
+本节优先于后文早期草案：任务只有 MainLayer=0、SecondaryLayer=1、ThirdLayer=2 三层；ThirdLayer 在菜单称 Additional（附加），与旧 Overload 命名为同一层。不存在第四个业务任务上下文。主要/次要/附加全部完成是汇总状态，不增路线。
+
+当前交付六个槽位：青色主要目标、橙色主要 PREP、紫色次要目标、绿色次要 PREP、粉色附加目标、浅绿色附加 PREP。第七条独立入口路线本轮不新增，入口动作暂使用对应层目标槽位。
+
+自动流程恢复为 key -> DC -> scan -> 解锁门入口 -> 对应层任务目标。已打开入口 DC 保留为任务上下文，不再一进入区域就清空并重新选择 DC；它不再被当作待插 key 的动作。手动选择保留原有目标查看能力，不以 solved 直接停止。主线搜索与细化保持基线。
+
+日志保留 ObjectiveState / ObjectiveCatalog / ProgressionState / BulkheadState / RouteDecision，新增 GeneratorRecovery，实测重点核对 L2 的门关联、chain 和目标 node。等待插key的DC每次刷新重新按当前可达性排名，携带key对应DC优先；找到key不再等于锁定后续DC。关联Bulkhead的Closed状态不当作解锁入口。Generator在InLevel后分别对空cluster/core列表有界补扫，避免加载期耗尽AutoRescan后永久漏对象。以下关于四类/附加待映射的描述为历史规划，由本节取代。
+
+## 0. 诊断试验版（2026-11-14，历史记录）
+
+实施起点为 2575900。用户已同意先交付独立槽位、渲染和详细任务诊断；附加类别的底层映射需通过实机日志确认，不假定第四个 Layer。
+
+本试验版：Secondary 紫色/绿色与 Overload 粉色/浅绿色各自发布；主线青色/橙色不变。菜单新增各自的手动目标选项与 Auto，已启动任务目标不再依赖 active DC 才可选择。附加业务类别蓝色/金色两条路线尚未接入，九路线最终容量不代表试验版已经全部实现。
+
+开启 ESP Diagnostic 后，ObjectiveState、ObjectiveCatalog、ProgressionState、BulkheadState 按变化输出；RouteDecision 记录路线归属与前置。不写入任务状态，不调用激活/完成接口。
+
+测试范围：静态连线检查 + 现有 mocked 导航 fixture + MSVC Release 构建；实际激活、手动切换和类别映射由游戏内测试确认。状态数据短暂消失时不将其视为完成，不猜测后续 DC。
+
 ## 1. 文档目的
 
 在不重写现有青线寻路、路径细化和 Bulkhead 候选算法的前提下，扩展导航显示与任务上下文管理：
 
-- 主线、次要任务、Overload 各自保留任务上下文；
+- 最终目标为主线、次要任务、附加任务、Overload 四类业务上下文；附加类别实际 layer/chain/Progression 映射待诊断验证，非第四个底层 Layer；
 - 多个任务可以同时存在，但自动导航每类只选择一个当前目标；
 - 主线和支线前置路线不互相覆盖；
 - 手动选择目标后，仍沿用现有任务阶段推进逻辑；
@@ -43,6 +63,8 @@
 | 橙色 | 主线当前前置 |
 | 紫色 | 当前次要任务目标；没有活动次要目标时，作为 Bulkhead fallback |
 | 绿色 | 次要任务前置，包括 Bulkhead key/DC |
+| 蓝色（后续接入） | 附加任务目标；映射确认后启用 |
+| 金黄色（后续接入） | 附加任务前置；与其他 PREP 隔离 |
 | 粉色 | 当前 Overload 目标 |
 | 浅绿色 | Overload 前置；第一阶段可与绿色共享显示策略，但数据上下文必须独立 |
 
