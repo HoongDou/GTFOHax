@@ -12,12 +12,12 @@ const gate=source.slice(source.indexOf('    static bool IsLockedBulkheadPortal(v
 assert(gate.includes('status == 9 || status == 10 || status == 11 || status == 16'));
 assert(!gate.includes('DoorStatusIsPassable(status)'));
 const scan=source.slice(source.indexOf('    void UpdateWorldScan()'));
-assert(scan.includes('generatorRetries=60'));
-assert(scan.includes('ScanWorldType(9,recovery)'));
-assert(scan.includes('ScanWorldType(10,recovery)'));
-assert(scan.includes('if(!coresMissing && !clustersMissing) generatorRetries=0'));
-assert(scan.includes('clustersMissing?ScanWorldType(9,recovery)'));
-assert(scan.includes('coresMissing?ScanWorldType(10,recovery)'));
+assert(!scan.includes('generatorRetries'));
+assert(scan.includes('attempts>=5'));
+assert(scan.includes('LG_Factory_get_BuildDone'));
+assert(scan.includes('Global_get_IsGenerating'));
+assert(scan.includes('source=spawn-hooks'));
+assert(scan.includes('source=late-injection'));
 // Scenario contract: a carried key outranks a ground key, but unreachable DCs never enter ranking.
 const select=items=>items.filter(x=>x.reachable).sort((a,b)=>Number(b.carried)-Number(a.carried)||a.cost-b.cost)[0]?.id;
 assert.equal(select([{id:'blocked',reachable:false,carried:true,cost:1},{id:'valid',reachable:true,carried:true,cost:30}]),'valid');

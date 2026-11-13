@@ -1,5 +1,11 @@
 # 导航路线多上下文开发文档
 
+## 最新修订：生成生命周期与几何复用（2026-11-14）
+
+回退基线8aefa7b。撤销60次Generator轮询，正常生成期用对象Setup/OnBuildDone登记（补core.Setup），生成完成后直接消费缓存；局内注入则等待InLevel、Factory.BuildDone且非IsGenerating后全类型补扫，最多5次。缺少可选类别不重复触发全量扫描；取消UpdateNavAssistant重复AutoRescan。WorldDiscovery输出来源、次数和耗时。
+
+所有任务线/PREP已有partial+目标点细化。支线主入口补充与青线相同的可选verified FineNav；未启用或失败仍使用portal-ordered partial+point。青线主体/权重不变，当前DC可达性约束不变；不把几何细化当作全局最短证明。
+
 ## 当前修订：三层阶段恢复版（2026-11-14）
 
 本节优先于后文早期草案：任务只有 MainLayer=0、SecondaryLayer=1、ThirdLayer=2 三层；ThirdLayer 在菜单称 Additional（附加），与旧 Overload 命名为同一层。不存在第四个业务任务上下文。主要/次要/附加全部完成是汇总状态，不增路线。

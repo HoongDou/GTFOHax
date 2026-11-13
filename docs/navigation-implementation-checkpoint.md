@@ -1,5 +1,16 @@
 # 导航试验版实施检查点
 
+## 生命周期扫描修订（2026-11-14，基线8aefa7b）
+
+开始时工作区干净，先前版本已提交8aefa7b。按用户要求先有Git回退点再修改，无空提交。
+
+移除60次Generator补扫和UpdateNavAssistant中独立的3次AutoRescan，统一由UpdateWorldScan负责。dump真实就绪接口为LG_Factory.BuildDone和Global.IsGenerating。观察到Generating的正常加载使用Setup/OnBuildDone缓存；新增LG_PowerGenerator_Core.Setup登记standalone core。中途注入InLevel且factory已完成，执行全类型Rescan，只有terminal锚点仍缺失时才重试，最多5次；空generator/可选类别不视为失败。每次输出扫描耗时、次数、来源。terminal是就绪代理，特殊无terminal关卡会用尽5次后停止；非实机全覆盖证明。预算按世界生成周期计数，切维度/玩家替换不重置；真实Generating转换要求actualState和previousState核对。真退出时同步清理core缓存，checkpoint例外保留。
+
+路线：支线入口原有RefineWalkPolyline(true)已经包含partial+point；新增与青线相同的可选verified FineNav分支，回退保持portal顺序和精确终点。青线主体不改，DC候选可达性规则不放宽。全局实际最短并非由partial几何保证。
+
+TDD off，修改后6个静态脚本、现有8个mock回归、生产构建和EXE嵌入校验。实机spawn hook执行、late-injection扫描次数/耗时与门路程待验证。用户仅要求修改前提交，回退点8aefa7b已存在，完成版保留工作区。6个静态/规格脚本、8个mock fixture通过；MSVC最终生成DLL/EXE，内嵌校验与build同步通过。EXE时间2026-11-14 03:27:56，SHA256=564839db8bd02803f1f286b6dd204c5540229d737965e7347edbf014b24350d5。DLL SHA256=ee5335952429c578b0f29271686839b82e6f3aa4f9632de9bce0af46b100000d。命令在产物生成后未退出，结束遗留进程；不宣称该进程退出码为成功。
+
+
 ## DC 重选与 Generator 补扫修复（2026-11-14）
 
 用户授权修复后提交本轮导航试验代码。已有绿色PREP保留，主要青线搜索/细化不改。DC等待插key阶段每次分支刷新重选，carried/team key优先于地面key，且必须经过当前严格可达的课程图路径；携带key候选终点统一使用真实DC locator。Bulkhead锁组件有关联DC时，Closed=1不再套用普通门可手动通行规则，仅9/10/11/16视为解锁入口。已插key/解锁DC保留任务上下文。

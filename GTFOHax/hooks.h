@@ -37,6 +37,7 @@ namespace Hooks
 
     void hkLG_PowerGeneratorCluster_Setup(app::LG_PowerGeneratorCluster* __this, int32_t objectiveChainIndex, MethodInfo* method);
     void hkLG_PowerGeneratorCluster_OnBuildDone(app::LG_PowerGeneratorCluster* __this, MethodInfo* method);
+    void hkLG_PowerGenerator_Core_Setup(app::LG_PowerGenerator_Core* __this, MethodInfo* method);
 
     void hkGameStateManager_ChangeState(app::eGameStateName__Enum nextState, MethodInfo* method);
     

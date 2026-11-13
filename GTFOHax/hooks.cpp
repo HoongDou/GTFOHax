@@ -168,6 +168,7 @@ void Hooks::InitHooks()
     HOOKATTACH(LG_ComputerTerminal_Setup);
     HOOKATTACH(LG_PowerGeneratorCluster_Setup);
     HOOKATTACH(LG_PowerGeneratorCluster_OnBuildDone);
+    HOOKATTACH(LG_PowerGenerator_Core_Setup);
 
     HOOKATTACH(GameStateManager_ChangeState);
     HOOKATTACH(Application_Quit);
@@ -967,10 +968,26 @@ void Hooks::hkLG_PowerGeneratorCluster_OnBuildDone(app::LG_PowerGeneratorCluster
     RegisterGeneratorCluster(__this);
 }
 
+void Hooks::hkLG_PowerGenerator_Core_Setup(app::LG_PowerGenerator_Core* __this, MethodInfo* method)
+{
+    static auto original = reinterpret_cast<void (*)(app::LG_PowerGenerator_Core*, MethodInfo*)>(hooks["LG_PowerGenerator_Core_Setup"]);
+    original(__this, method);
+    if (!__this) return;
+    std::lock_guard<std::mutex> lock(G::worldGeneratorMtx);
+    for (const auto& entry : ESP::worldGenerators) if (entry.core == __this) return;
+    ESP::worldGenerators.emplace_back(__this);
+}
+
 void Hooks::hkGameStateManager_ChangeState(app::eGameStateName__Enum nextState, MethodInfo* method)
 {
     static auto fpOFunc = reinterpret_cast<void (*)(app::eGameStateName__Enum, MethodInfo*)>(hooks["GameStateManager_ChangeState"]);
+    const auto previousState=app::GameStateManager_get_CurrentStateName(NULL);
     fpOFunc(nextState, method);
+    const auto actualState=app::GameStateManager_get_CurrentStateName(NULL);
+    // Claim full spawn-hook coverage only when observing the real pre-generation transition.
+    if(actualState==nextState && (nextState!=app::eGameStateName__Enum::Generating
+        || previousState<app::eGameStateName__Enum::Generating))
+        ESP::ObserveWorldGeneration(nextState);
 
     if (nextState < app::eGameStateName__Enum::Generating || nextState > app::eGameStateName__Enum::InLevel)
     {
@@ -1026,6 +1043,7 @@ void Hooks::hkGameStateManager_ChangeState(app::eGameStateName__Enum nextState, 
             G::worldBulkheadMtx.unlock();
             G::worldGeneratorMtx.lock();
             ESP::worldGeneratorClusters.clear();
+            ESP::worldGenerators.clear();
             G::worldGeneratorMtx.unlock();
         }
     }

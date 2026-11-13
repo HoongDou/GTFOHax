@@ -424,44 +424,8 @@ namespace ESP
         app::AIG_CourseNode* playerNode = PlayerCourseNode();
         const bool playerNodeOk = playerNode != nullptr;
 
-        // Injecting after the level has loaded means no *_Setup hook will ever fire, so every world
-        // list stays empty and the only "objective" is the exit marker. Fill them once, here, on the
-        // game thread - a handful of attempts, then give up so a level with nothing never loops.
-        {
-            size_t items = 0, carry = 0, hsu = 0, bulkheads = 0, terminals = 0, generators = 0, keys = 0;
-            { std::lock_guard<std::mutex> lk(G::worldItemsMtx);  items = worldItems.size(); }
-            { std::lock_guard<std::mutex> lk(G::worldCarryMtx);  carry = worldCarryItems.size(); }
-            { std::lock_guard<std::mutex> lk(G::worldHSUMtx);    hsu   = worldHSUItems.size(); }
-            { std::lock_guard<std::mutex> lk(G::worldBulkheadMtx); bulkheads = worldBulkheadDCs.size(); }
-            { std::lock_guard<std::mutex> lk(G::worldTerminalsMtx); terminals = worldTerminals.size(); }
-            { std::lock_guard<std::mutex> lk(G::worldGeneratorMtx); generators = worldGeneratorClusters.size() + worldGenerators.size(); }
-            { std::lock_guard<std::mutex> lk(G::worldKeyMtx);    keys  = worldKeys.size(); }
-
-            static ULONGLONG s_lastAutoRescan = 0;
-            static int s_autoRescans = 0;
-            const ULONGLONG autoNow = GetTickCount64();
-            // Check all critical lists, allow up to 3 retries with longer intervals
-            const bool anyEmpty = (items == 0 || carry == 0 || hsu == 0 || bulkheads == 0 || terminals == 0 || generators == 0 || keys == 0);
-            if (anyEmpty && s_autoRescans < 3 && autoNow - s_lastAutoRescan > 2500)
-            {
-                s_lastAutoRescan = autoNow;
-                s_autoRescans++;
-                il2cppi_log_write("AutoRescan: world lists incomplete, rebuilding (" + std::to_string(s_autoRescans) + "/3)"
-                    + " items=" + std::to_string(items) + " carry=" + std::to_string(carry) + " hsu=" + std::to_string(hsu)
-                    + " bulkheads=" + std::to_string(bulkheads) + " terminals=" + std::to_string(terminals)
-                    + " generators=" + std::to_string(generators) + " keys=" + std::to_string(keys));
-                Rescan();
-            }
-            else if (!anyEmpty)
-            {
-                // Lists are populated again: reset the budget so the next mid-level injection (a new
-                // level, or a re-inject) gets its own attempts. Without this the counter stays at 3
-                // forever and auto-rescan silently stops working.
-                s_autoRescans = 0;
-                s_lastAutoRescan = 0;
-            }
-        }
-
+        // World discovery is owned by UpdateWorldScan after factory readiness.
+        // Empty optional object types are not a reason to scan the whole scene.
         std::string managerLog;
         auto managerClass = FindGameClass("WardenObjectiveManager", managerLog);
         auto managerStatics = managerClass
@@ -2047,7 +2011,10 @@ namespace ESP
                 next.push_back(point);
             }
             next.push_back(position);
-            const bool complete=RefineWalkPolyline(next,true);
+            // Match cyan geometry: optional verified fine route, otherwise portal-ordered
+            // partial NavMesh corners plus the exact objective point.
+            const bool complete=(fineNavigationEnabled && FindFineRoute(from,node,playerPos,position,next))
+                || RefineWalkPolyline(next,true);
             points=std::move(next);label=name+(complete?"":" [course segments: local path unverified]");
             return points.size()>=2;
         };
@@ -2897,67 +2864,57 @@ namespace ESP
                           " positioned=" + std::to_string(positioned) + " keys=[" + keys + "]");
     }
 
+    namespace {
+        bool observedGeneration = false;
+        bool generationChanged = false;
+    }
+
+    void ObserveWorldGeneration(app::eGameStateName__Enum state)
+    {
+        if (state == app::eGameStateName__Enum::Generating) {
+            observedGeneration = true;
+            generationChanged = true;
+        } else if (state < app::eGameStateName__Enum::Generating) {
+            observedGeneration = false;
+            generationChanged = true;
+        }
+    }
+
     void UpdateWorldScan()
     {
-        // world_spawn 已把整张图的对象建好，所以不做周期扫描：
-        //   - 局内注入：关卡已加载完，由 UpdateNavAssistant 的 AutoRescan 补扫一次；
-        //   - 关卡加载/切换：玩家或维度变化时，在这里完整 Rescan 一次。
-        static void* s_lastPlayer = nullptr;
-        static app::eDimensionIndex__Enum s_lastDimension = static_cast<app::eDimensionIndex__Enum>(-1);
-        static ULONGLONG s_dueAt = 0;
-        static bool s_pending = false;
-        static int generatorRetries = 0;
-        static ULONGLONG nextGeneratorScan = 0;
-        static bool wasInLevel = false;
-
-        if (app::GameStateManager_get_CurrentStateName(NULL) != app::eGameStateName__Enum::InLevel) {
-            wasInLevel=false;
+        static int attempts = 0;
+        static ULONGLONG due = 0;
+        static bool complete = false;
+        if (!G::localPlayer) return;
+        // Budget belongs to the world, not player/Dimension; moving or respawning
+        // must never start another full-scene scan cycle.
+        if (generationChanged) {
+            attempts=0; due=0; complete=false; generationChanged=false;
+        }
+        if (complete) return;
+        if (app::GameStateManager_get_CurrentStateName(NULL) != app::eGameStateName__Enum::InLevel
+            || !app::LG_Factory_get_BuildDone(NULL) || app::Global_get_IsGenerating(NULL)) return;
+        if (observedGeneration) {
+            // Setup/OnBuildDone hooks collected objects during generation, including standalone cores.
+            complete=true;
+            il2cppi_log_write("WorldDiscovery: source=spawn-hooks factoryReady=1");
+            LogGeneratorDiagnostics();
             return;
         }
-        if (!wasInLevel) {
-            wasInLevel=true;
-            generatorRetries=60;
-            nextGeneratorScan=GetTickCount64()+2000;
-            s_pending=true;
-            s_dueAt=GetTickCount64()+1000;
-        }
-        if (!G::localPlayer)
-            return;
-
-        const auto dimension = G::localPlayer->fields._.m_dimensionIndex;
-        if (s_lastPlayer != G::localPlayer || s_lastDimension != dimension)
-        {
-            s_lastPlayer = G::localPlayer;
-            s_lastDimension = dimension;
-            s_dueAt = GetTickCount64() + 1000;
-            s_pending = true;
-            generatorRetries=60;
-            nextGeneratorScan=GetTickCount64()+2000;
-        }
-
-        // Initial scans can run before generator spawn. Retry only the missing
-        // generator types after entering the level, bounded to 120 seconds.
-        if(generatorRetries>0 && GetTickCount64()>=nextGeneratorScan) {
-            bool coresMissing,clustersMissing;
-            {std::lock_guard<std::mutex> lock(G::worldGeneratorMtx);
-                coresMissing=worldGenerators.empty();clustersMissing=worldGeneratorClusters.empty();}
-            if(!coresMissing && !clustersMissing) generatorRetries=0;
-            else {
-                --generatorRetries;
-                nextGeneratorScan=GetTickCount64()+2000;
-                std::string recovery;
-                const int clusters=clustersMissing?ScanWorldType(9,recovery):-1;
-                const int cores=coresMissing?ScanWorldType(10,recovery):-1;
-                il2cppi_log_write("GeneratorRecovery: clusters="+std::to_string(clusters)+" cores="+std::to_string(cores)
-                    +" remaining="+std::to_string(generatorRetries));
-            }
-        }
-        if (!s_pending || GetTickCount64() < s_dueAt)
-            return;
-
-        s_pending = false;
+        if (GetTickCount64()<due) return;
+        const auto started=std::chrono::steady_clock::now();
         Rescan();
-        LogGeneratorDiagnostics();
+        ++attempts;
+        bool anchorsPresent;
+        { std::lock_guard<std::mutex> lock(G::worldTerminalsMtx);
+            anchorsPresent=!worldTerminals.empty(); }
+        // Do not retry because a map legitimately has no generator/cluster/pickup category.
+        complete=anchorsPresent || attempts>=5;
+        due=GetTickCount64()+2000;
+        const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+        il2cppi_log_write("WorldDiscovery: source=late-injection attempt="+std::to_string(attempts)
+            +" anchors="+std::to_string(anchorsPresent)+" done="+std::to_string(complete)+" ms="+std::to_string(ms));
+        if(complete) LogGeneratorDiagnostics();
     }
 
     void Init()

@@ -489,6 +489,8 @@ namespace ESP
 
     // Round-robin rescan of the object types that appear after injection (cells, generators, terminals).
     void UpdateWorldScan();
+    // Called from the game-state hook; records generation versus late injection.
+    void ObserveWorldGeneration(app::eGameStateName__Enum state);
 
     // Objective list read straight from WardenObjectiveManager (static Current), grouped by layer so
     // parallel and side objectives are visible instead of guessed.
