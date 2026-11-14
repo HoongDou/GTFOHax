@@ -17,6 +17,7 @@ namespace ESP
     enum class DoorRouteState { Passable, Prerequisite, Scan, Unknown, Blocked };
     enum class RouteSearchResult { Found, NoPath, Unknown };
     static DoorRouteState ClassifyPortal(void* portal);
+    static app::LG_HSUActivator_Core* HSUPrerequisiteForPortal(void* portal);
     static bool HasPrepAction(DoorRouteState state) { return state == DoorRouteState::Prerequisite || state == DoorRouteState::Scan; }
     static std::string PortalAlarmInfo(void* portal);
     static bool prepHasCoarseSegments = false;
@@ -1098,12 +1099,61 @@ namespace ESP
         auto puzzle = reinterpret_cast<app::ChainedPuzzleInstance*>(FieldPtrOf(locks, "<ChainedPuzzleToSolve>k__BackingField"));
         return puzzle && IsUnityObjectAlive(puzzle) && app::ChainedPuzzleInstance_get_IsSolved(puzzle, NULL);
     }
+    // Only recognize an objective-controlled lock when the current objective's
+    // explicit unlock event addresses this exact zone entrance gate.
+    static app::LG_HSUActivator_Core* HSUPrerequisiteForPortal(void* portal)
+    {
+        auto door=FieldPtrOf(portal,"m_door");
+        if(!door) return nullptr;
+        for(int layer=0;layer<3;++layer) {
+            const auto kind=static_cast<app::LG_LayerType__Enum>(layer);
+            const int chain=app::WardenObjectiveManager_GetCurrentChainIndex(kind,NULL);
+            app::IWardenObjective* objective=nullptr;
+            if(!app::WardenObjectiveManager_TryGetWardenObjective(kind,chain,&objective,NULL)||!objective) continue;
+            auto core=reinterpret_cast<app::LG_HSUActivator_Core*>(FieldPtrOf(objective,"m_hsuActivatorCore"));
+            if(!core || !IsUnityObjectAlive(core) || !core->fields.m_stateReplicator) continue;
+            auto data=FieldPtrOf(objective,"<WardenObjectiveData>k__BackingField");
+            for(const char* field:{"<ActivateHSU_Events>k__BackingField"}) {
+                auto events=FieldPtrOf(data,field);
+                for(int i=0;i<ListSizeOf(events)&&i<128;++i) {
+                    auto event=reinterpret_cast<app::WardenObjectiveEventData*>(ListItemOf(events,i));
+                    if(!event)continue;
+                    const auto& e=event->fields;
+                    if(e._Type_k__BackingField!=app::eWardenObjectiveEventType__Enum::UnlockSecurityDoor
+                        && e._Type_k__BackingField!=app::eWardenObjectiveEventType__Enum::OpenSecurityDoor)continue;
+                    if(e._Condition_k__BackingField) continue; // conditional mapping needs runtime proof
+                    for(const char* side:{"m_nodeA","m_nodeB"}) {
+                        auto node=FieldPtrOf(portal,side);
+                        auto zone=reinterpret_cast<app::LG_Zone*>(FieldPtrOf(node,"m_zone"));
+                        if(!zone || !zone->fields.m_sourceGate)continue;
+                        if(app::LG_Gate_get_SpawnedDoor(zone->fields.m_sourceGate,NULL)!=reinterpret_cast<app::iLG_Door_Core*>(door))continue;
+                        if(app::LG_Zone_get_DimensionIndex(zone,NULL)==e._DimensionIndex_k__BackingField
+                            && zone->fields.m_layer && zone->fields.m_layer->fields.m_type==e._Layer_k__BackingField
+                            && app::LG_Zone_get_LocalIndex(zone,NULL)==e._LocalIndex_k__BackingField) {
+                            if(G::espDiagnostic) {
+                                static std::unordered_set<void*> logged;
+                                if(logged.insert(portal).second) il2cppi_log_write("HSUGateMapping: portal="+std::to_string(reinterpret_cast<uintptr_t>(portal))
+                                    +" activator="+std::to_string(reinterpret_cast<uintptr_t>(core))+" layer="+std::to_string(layer)
+                                    +" chain="+std::to_string(chain)+" eventTrigger="+std::to_string(static_cast<int>(e._Trigger_k__BackingField))
+                                    +" delay="+std::to_string(e._Delay_k__BackingField));
+                            }
+                            return core;
+                        }
+                    }
+                }
+            }
+        }
+        return nullptr;
+    }
+
     static DoorRouteState ClassifyPortal(void* portal)
     {
         if (!portal) return DoorRouteState::Unknown;
         bool breakable = true;
         const int status = DoorStatusOf(portal, breakable);
-        if (status == 2 || status == 7) return DoorRouteState::Blocked;
+        if (status == 2) return DoorRouteState::Blocked;
+        if (status == 7) return HSUPrerequisiteForPortal(portal)
+            ? DoorRouteState::Prerequisite : DoorRouteState::Blocked;
         // A chained-puzzle door only needs a scan at the door itself: you can walk through it, so it must
         // not be a prerequisite (nothing to fetch) nor count as a blocked door on the cyan route.
         if (status == 4 || status == 5 || status == 8)
@@ -1228,6 +1278,7 @@ namespace ESP
         app::LG_PowerGenerator_Core* generator = nullptr;
         app::LG_BulkheadDoorController_Core* controller = nullptr;
         bool puzzle = false;
+        app::LG_HSUActivator_Core* hsuActivator = nullptr;
     };
 
     static PrepRequirement ReadPrepRequirement(void* portal, const app::Vector3& approach)
@@ -1242,6 +1293,8 @@ namespace ESP
         ReadDoorLockRequirement(portal, r.key, bulkheadKey, r.puzzle, &r.controller);
         if (!r.key) r.key = bulkheadKey;
         r.generator = NeededGeneratorForPortal(portal);
+        bool breakable=false;
+        if(DoorStatusOf(portal,breakable)==7) r.hsuActivator=HSUPrerequisiteForPortal(portal);
         return r;
     }
 
@@ -1293,6 +1346,29 @@ namespace ESP
             }
             label = name; return points.size()>=2;
         };
+        if(r.hsuActivator) {
+            auto core=r.hsuActivator;
+            if(!IsUnityObjectAlive(core)) {label="HSU activator unavailable";return false;}
+            if(core->fields.m_stateReplicator && static_cast<int>(core->fields.m_stateReplicator->fields.m_currentState.status)!=0) {
+                auto align=core->fields.m_itemGoingInAlign;
+                if(!align || !IsUnityObjectAlive(align))return false;
+                return routeTo(app::Transform_get_position(align,NULL),"HSU processing / wait for door event",
+                    app::LG_HSUActivator_Core_get_SpawnNode(core,NULL));
+            }
+            auto item=core->fields.m_linkedItemGoingIn;
+            if(!item || !IsUnityObjectAlive(item)) {label="HSU input item not observed";return false;}
+            const bool carried=app::CarryItemPickup_Core_get_PickedUpByPlayer(item,NULL)!=nullptr;
+            if(!carried) {
+                auto transform=app::Component_1_get_transform(reinterpret_cast<app::Component_1*>(item),NULL);
+                if(!transform || !IsUnityObjectAlive(transform))return false;
+                return routeTo(app::Transform_get_position(transform,NULL),"Neonate HSU (fetch)",
+                    app::CarryItemPickup_Core_get_SpawnNode(item,NULL));
+            }
+            auto align=core->fields.m_itemGoingInAlign;
+            if(!align || !IsUnityObjectAlive(align))return false;
+            return routeTo(app::Transform_get_position(align,NULL),"HSU activator (insert Neonate)",
+                app::LG_HSUActivator_Core_get_SpawnNode(core,NULL));
+        }
         if (r.key)
         {
             app::Vector3 pos{}; std::string name;
@@ -2443,8 +2519,21 @@ namespace ESP
                     if (sameGeometry) next=mainPoints;
                     else {
                         coarseSegments = false;
-                        if (!fineNavigationEnabled || !FindFineRoute(playerNode,targetNode,playerPos,chosen->position,next))
-                            coarseSegments = !RefineWalkPolyline(next, true);
+                        if (!fineNavigationEnabled || !FindFineRoute(playerNode,targetNode,playerPos,chosen->position,next)) {
+                            // A prerequisite earlier in the route must not veto a complete
+                            // walking corridor inside the later rooms. Preserve its prefix.
+                            size_t suffixStart=0;
+                            for(size_t i=1;i<portals.size();++i)
+                                if(ClassifyPortal(portals[i])!=DoorRouteState::Passable) suffixStart=i;
+                            std::vector<app::Vector3> suffix{next[suffixStart]};
+                            if(AppendWalkPath(next[suffixStart],chosen->position,suffix,false)) {
+                                if(Distance3(suffix.back(),chosen->position)>0.05f) suffix.push_back(chosen->position);
+                                std::vector<app::Vector3> prefix(next.begin(),next.begin()+suffixStart+1);
+                                const bool prefixComplete=prefix.size()<2 || RefineWalkPolyline(prefix,true);
+                                prefix.insert(prefix.end(),suffix.begin()+1,suffix.end());
+                                next=std::move(prefix);coarseSegments=!prefixComplete;
+                            } else coarseSegments = !RefineWalkPolyline(next, true);
+                        }
                         geometryPortals=portals;geometryTarget=chosen->position;geometryPlayerNode=playerNode;geometryStamp=now;geometryOrigin=playerPos;
                     }
                     // Do not discard the first NavMesh corner just because it is near the player.

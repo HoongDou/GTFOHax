@@ -1,0 +1,13 @@
+import fs from 'node:fs';import assert from 'node:assert/strict';
+const s=fs.readFileSync(new URL('../../GTFOHax/hacks/esp.cpp',import.meta.url),'utf8').replaceAll('\r','');
+assert(s.includes('WardenObjectiveManager_TryGetWardenObjective(kind,chain'));
+assert(s.includes('LG_Gate_get_SpawnedDoor(zone->fields.m_sourceGate,NULL)'));
+assert(s.includes('if(e._Condition_k__BackingField) continue'));
+assert(s.includes('HSUPrerequisiteForPortal(portal)\n            ? DoorRouteState::Prerequisite : DoorRouteState::Blocked'));
+assert(s.includes('m_linkedItemGoingIn'));
+assert(s.includes('HSU processing / wait for door event'));
+assert(!s.includes('"<ActivateHSU_Events>k__BackingField","<EventsOnActivate>'));
+assert(s.includes('HSUGateMapping:'));
+assert(s.includes('HSU activator (insert Neonate)'));
+assert(s.includes('prefix.insert(prefix.end(),suffix.begin()+1,suffix.end())'));
+console.log('PASS: current-chain HSU owner, exact gate/event identity, unknown locks blocked, separate fetch/insert and suffix splice. Static only.');
