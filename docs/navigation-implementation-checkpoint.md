@@ -1,5 +1,23 @@
 # 导航试验版实施检查点
 
+## 共用紫/粉回折修复及取消DC断尾（2026-11-14）
+
+用户反馈门/key/HSU固定目标仍回折，不能只用DC partial解释。日志证实入口与HSU每0.5s往返。恢复53517f9 visitedDoor语义，改为每层RootContext独立记忆；门重新锁定重置。
+
+确定的C++缺陷：AppendWalkPath输入from原为引用，Refine传输出vector.back()，push_back扩容后remember再次读取from，构成悬空引用。改端点按值传入，缓存键在扩容后仍稳定；共享青线路径函数仅修内存语义，不改青线选路主体。
+
+紫/粉所有routeTo先验证课程图边可通过，再尝试一条完整NavMesh corridor；完整时不再强制经过近似portal中心并重起查询，partial整段结果丢弃后沿用旧版portal顺序partial+point。用户明确要求取消DC断尾，已移除breakUnverified参数和相关NaN插入；不以断线掩盖错误。真实地图全局最短、门采样位置仍未闭环，不能声称已实机根治。
+
+BranchGeometry日志包含每类action原始anchors和最终output（最多96点，变化或每3s）；便于区分原锚点绕路和局部角点回绕。新增path-input-alias-regression通过强制扩容验证输入值稳定（mock，不是Unity）。
+
+
+## DC corridor修复（基线13c08db）
+
+用户要求保存当前版本，已提交13c08dbe46e66c31ea95defa8fa88c3744569da5。当前只修DC插key路线：候选过滤与routeTo都用reachableOnly=true、excludeLockedBulkhead；禁用DC动作的FineNav捷径，保留筛选出的portal corridor。RefineWalkPolyline新增默认false的breakUnverified参数，仅DC动作开启；partial角点保留，但未验证的尾段插入RouteGap，避免实线穿墙补到locator。其他路线默认参数行为不变，青线和绿色PREP不改。DCCorridor按变化记录from/to node、locator与portal状态。
+
+验证：独立只读评审未发现新增阻断；7个静态/规格检查通过、8个原有mock fixture通过；NaN gap不被绘制器或advance跨接。真实Unity路径与DC locator位置仍待实测。验收限制：可能出现断线而非假连续；这表示局部路径未验证，不应宣称DC局部完全可达。locator/SpawnNode空间对应仍需实机日志确认；不重新猜测最近节点来掩盖元数据问题。
+
+
 ## 生命周期扫描修订（2026-11-14，基线8aefa7b）
 
 开始时工作区干净，先前版本已提交8aefa7b。按用户要求先有Git回退点再修改，无空提交。

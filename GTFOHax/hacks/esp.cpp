@@ -20,7 +20,7 @@ namespace ESP
     static bool HasPrepAction(DoorRouteState state) { return state == DoorRouteState::Prerequisite || state == DoorRouteState::Scan; }
     static std::string PortalAlarmInfo(void* portal);
     static bool prepHasCoarseSegments = false;
-    static bool AppendWalkPath(const app::Vector3& from,const app::Vector3& to,std::vector<app::Vector3>& points,bool allowPartial);
+    static bool AppendWalkPath(app::Vector3 from,app::Vector3 to,std::vector<app::Vector3>& points,bool allowPartial);
     static app::AIG_CourseNode* PlayerCourseNode();   // defined with the field helpers below
     static int32_t ListSizeOf(void* list);
     static float   PortalExtraCost(void* portal);
@@ -1378,7 +1378,7 @@ namespace ESP
     };
 
     // Cache a rooted managed path; reuse it only from the game thread.
-    static bool AppendWalkPath(const app::Vector3& from, const app::Vector3& to, std::vector<app::Vector3>& points, bool allowPartial = false)
+    static bool AppendWalkPath(app::Vector3 from, app::Vector3 to, std::vector<app::Vector3>& points, bool allowPartial = false)
     {
         struct Entry { app::Vector3 from, to; std::vector<app::Vector3> corners; bool ok; ULONGLONG stamp; void* player; bool partial; };
         static std::vector<Entry> cache;
@@ -1967,6 +1967,7 @@ namespace ESP
             void* player=nullptr; int layer=-1; app::eDimensionIndex__Enum dimension{};
             app::LG_BulkheadDoorController_Core* controller=nullptr;
             uintptr_t identity=0, manual=0; int chain=-1; bool observed=false; NavTarget last;
+            app::LG_SecurityDoor* visitedDoor=nullptr;
         };
         static std::array<RootContext, 2> roots;
         auto& root = roots[layer - 1];
@@ -1989,13 +1990,13 @@ namespace ESP
         if (active && (!IsUnityObjectAlive(active) || !connectedDoor(active))) active = nullptr;
         // Retain the entrance DC as task context after activation. It must not be
         // discarded before its associated objective can be resolved.
-        auto routeTo = [&](const app::Vector3& position, app::AIG_CourseNode* node, const std::string& name, bool objectivePlan=false) {
+        auto routeTo = [&](const app::Vector3& position, app::AIG_CourseNode* node, const std::string& name, bool objectivePlan=false, bool dcAction=false) {
             if (!node)
                 for (float sample:{2.0f,4.0f,8.0f})
                     if(app::AIG_CourseNode_TryGetCourseNode(dimension,position,sample,&node,NULL)&&node)break;
             if(!node) {label="Branch: waiting for target node";return false;}
             std::vector<app::AIG_CourseNode*> chain;std::vector<void*> portals;float cost=0;
-            if(!FindCoursePath(from,node,chain,cost,&portals,nullptr,false,nullptr,!objectivePlan))
+            if(!FindCoursePath(from,node,chain,cost,&portals,nullptr,dcAction,nullptr,!objectivePlan))
             {label=objectivePlan?"Branch: root objective blocked / route unknown":"Branch: no reachable key/DC route";return false;}
             std::vector<app::Vector3> next{G::localPlayer->fields._.m_position};
 
@@ -2011,10 +2012,48 @@ namespace ESP
                 next.push_back(point);
             }
             next.push_back(position);
+            const auto anchors=next; // diagnostic comparison before local corner expansion
             // Match cyan geometry: optional verified fine route, otherwise portal-ordered
             // partial NavMesh corners plus the exact objective point.
-            const bool complete=(fineNavigationEnabled && FindFineRoute(from,node,playerPos,position,next))
-                || RefineWalkPolyline(next,true);
+            // DC action topology stays strictly reachable; geometry remains continuous.
+            // Prefer a complete local corridor only when every course edge is already
+            // passable. This avoids forcing a walk out to an approximate portal anchor
+            // and back into the same room. Partial whole-route results are discarded.
+            bool passableCorridor=true;
+            for(size_t i=1;i<portals.size();++i)
+                if(ClassifyPortal(portals[i])!=DoorRouteState::Passable) passableCorridor=false;
+            std::vector<app::Vector3> whole{playerPos};
+            bool complete=passableCorridor && AppendWalkPath(playerPos,position,whole,false);
+            if(complete) {
+                if(Distance3(whole.back(),position)>0.05f) whole.push_back(position);
+                next=std::move(whole);
+            } else {
+                complete=RefineWalkPolyline(next,true);
+            }
+            if (G::espDiagnostic) {
+                static std::array<std::string,2> lastCorridor;
+                static std::array<ULONGLONG,2> lastGeometryAt{};
+                std::string corridor="layer="+std::to_string(layer)+" dc="+std::to_string(reinterpret_cast<uintptr_t>(active))
+                    +" fromNode="+std::to_string(reinterpret_cast<uintptr_t>(from))+" toNode="+std::to_string(reinterpret_cast<uintptr_t>(node))
+                    +" target="+std::to_string(position.x)+","+std::to_string(position.y)+","+std::to_string(position.z)
+                    +" complete="+std::to_string(complete);
+                for(size_t i=1;i<portals.size();++i) {
+                    bool breakable=false;
+                    corridor+=" [portal="+std::to_string(reinterpret_cast<uintptr_t>(portals[i]))
+                        +" status="+std::to_string(DoorStatusOf(portals[i],breakable))+"]";
+                }
+                if(lastCorridor[layer-1]!=corridor || GetTickCount64()-lastGeometryAt[layer-1]>=3000) {
+                    lastCorridor[layer-1]=corridor;lastGeometryAt[layer-1]=GetTickCount64();
+                    auto dumpPoints=[](const std::vector<app::Vector3>& list) {
+                        std::string out;const size_t count=(std::min)(list.size(),static_cast<size_t>(96));
+                        for(size_t i=0;i<count;++i) {
+                            char value[112];snprintf(value,sizeof(value)," [%zu:%.2f,%.2f,%.2f]",i,list[i].x,list[i].y,list[i].z);out+=value;
+                        }
+                        return out;
+                    };
+                    il2cppi_log_write("BranchGeometry: action="+name+" "+corridor+" anchors="+dumpPoints(anchors)+" output="+dumpPoints(next));
+                }
+            }
             points=std::move(next);label=name+(complete?"":" [course segments: local path unverified]");
             return points.size()>=2;
         };
@@ -2128,12 +2167,15 @@ namespace ESP
             auto currentLayer=zone?zone->fields.m_layer:nullptr;
             const bool inside=currentLayer && static_cast<int>(currentLayer->fields.m_type)==layer;
             auto entrance=connectedDoor(active);
-            if(!inside && entrance->fields.m_bioScanAlign && IsUnityObjectAlive(entrance->fields.m_bioScanAlign)) {
+            if(inside) root.visitedDoor=entrance;
+            if(root.visitedDoor!=entrance && entrance->fields.m_bioScanAlign && IsUnityObjectAlive(entrance->fields.m_bioScanAlign)) {
                 const auto position=app::Transform_get_position(entrance->fields.m_bioScanAlign,NULL);
                 if(Distance3(playerPos,position)>3.0f)
                     return routeTo(position,nullptr,"Branch: unlocked Bulkhead door");
+                root.visitedDoor=entrance;
             }
         }
+        if(!entranceUnlocked) root.visitedDoor=nullptr; // checkpoint/door reset re-arms entry
         if (branchManualTargets[layer - 1] || entranceUnlocked)
         {
             const int currentChain=app::WardenObjectiveManager_GetCurrentChainIndex(static_cast<app::LG_LayerType__Enum>(layer),NULL);
@@ -2207,7 +2249,7 @@ namespace ESP
             auto terminal=reinterpret_cast<app::LG_GenericTerminalItem*>(active->fields.m_terminalItem);
             if(!terminal||!IsUnityObjectAlive(terminal))return false;
             position=app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminal,NULL);
-            return routeTo(position,app::LG_BulkheadDoorController_Core_get_SpawnNode(active,NULL),"Branch: Bulkhead DC (key carried)");
+            return routeTo(position,app::LG_BulkheadDoorController_Core_get_SpawnNode(active,NULL),"Branch: Bulkhead DC (key carried)",false,true);
         }
         auto scan=layer==1?active->fields.m_secondaryLayerScanHolder:active->fields.m_thirdLayerScanHolder;
         if(!scan||!IsUnityObjectAlive(scan))return false;

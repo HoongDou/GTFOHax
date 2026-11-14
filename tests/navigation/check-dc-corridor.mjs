@@ -1,0 +1,13 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const s=fs.readFileSync(new URL('../../GTFOHax/hacks/esp.cpp',import.meta.url),'utf8').replaceAll('\r','');
+assert(s.includes('nullptr,dcAction,nullptr,!objectivePlan'));
+assert(s.includes('complete=RefineWalkPolyline(next,true)'));
+assert(!s.includes('breakUnverified'));
+assert(s.includes('"Branch: Bulkhead DC (key carried)",false,true'));
+assert(s.includes('passableCorridor && AppendWalkPath(playerPos,position,whole,false)'));
+assert(s.includes('BranchGeometry:'));
+assert(s.includes('root.visitedDoor=entrance'));
+assert(s.includes('root.visitedDoor!=entrance'));
+assert(s.includes('static bool AppendWalkPath(app::Vector3 from, app::Vector3 to,'));
+console.log('PASS: DC strict topology, continuous partial fallback, verified whole corridor, entry memory and value-copy path inputs. Static checks only.');

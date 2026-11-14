@@ -4,7 +4,7 @@ const source=fs.readFileSync(new URL('../../GTFOHax/hacks/esp.cpp',import.meta.u
 const a=source.indexOf('    static bool ResolveNearbyBulkhead('),b=source.indexOf('    void UpdateNavPath()',a);
 const body=source.slice(a,b);
 assert(body.includes('bool objectivePlan=false'));
-assert(body.includes('nullptr,false,nullptr,!objectivePlan'));
+assert(body.includes('nullptr,dcAction,nullptr,!objectivePlan'));
 assert(body.includes('root.identity && !best'));
 assert(body.includes('waiting for previously observed objective'));
 assert(body.includes('if(root.chain!=currentChain)'));

@@ -24,6 +24,6 @@ assert.equal(attempts,5);
 assert(esp.includes('complete=anchorsPresent || attempts>=5'));
 assert(esp.includes('if (observedGeneration)'));
 assert(esp.includes('LG_Factory_get_BuildDone(NULL)'));
-assert(esp.includes('FindFineRoute(from,node,playerPos,position,next)'));
-assert(esp.includes('|| RefineWalkPolyline(next,true)'));
+assert(esp.includes('AppendWalkPath(playerPos,position,whole,false)'));
+assert(esp.includes('complete=RefineWalkPolyline(next,true)'));
 console.log('PASS: core spawn registration, factory readiness, no duplicate AutoRescan/60 retries, five-pass late scan cap, cyan-compatible branch geometry. Static checks only.');
