@@ -22,6 +22,7 @@ namespace ESP
     static std::string PortalAlarmInfo(void* portal);
     static bool prepHasCoarseSegments = false;
     static bool AppendWalkPath(app::Vector3 from,app::Vector3 to,std::vector<app::Vector3>& points,bool allowPartial);
+    static bool RefineWalkPolyline(std::vector<app::Vector3>& points, bool preserveCourseRoute = false);
     static app::AIG_CourseNode* PlayerCourseNode();   // defined with the field helpers below
     static int32_t ListSizeOf(void* list);
     static float   PortalExtraCost(void* portal);
@@ -1342,7 +1343,10 @@ namespace ESP
                     points.push_back(point);
                 }
                 points.push_back(pos);
-                prepHasCoarseSegments=true;
+                // Same refinement as the successful branch: without it these portal anchors stay off the
+                // walkable surface and the leading one is never consumed.
+                if(!RefineWalkPolyline(points,true))
+                    prepHasCoarseSegments=true;
             }
             label = name; return points.size()>=2;
         };
@@ -1727,7 +1731,7 @@ namespace ESP
         return length;
     }
 
-    static bool RefineWalkPolyline(std::vector<app::Vector3>& points, bool preserveCourseRoute = false)
+    static bool RefineWalkPolyline(std::vector<app::Vector3>& points, bool preserveCourseRoute)
     {
         if (points.size() < 2) return false;
         // The course chain owns portal order. Never attach a global partial endpoint to a nearby
@@ -2643,9 +2647,36 @@ namespace ESP
         auto advance = [&](std::vector<app::Vector3>& points) {
             if (points.empty()) return 0.0f;
             points.front() = playerPos;
-            // Consume only the leading doorway. Never toggle every waypoint on a distance threshold.
-            while (points.size() > 2 && Distance3(points[1], playerPos) < 0.25f)
+            // Consume the leading anchor when the player stands on it, or when the player has already walked
+            // past it and is on the following leg. The second rule matters for the prep route: its course
+            // anchors come from portal positions and can sit slightly off the walkable surface, so the
+            // 0.25 m rule alone never fires and the head of the line becomes a straight cut through walls.
+            while (points.size() > 2)
+            {
+                const float leadDistance = Distance3(points[1], playerPos);
+                bool consumed = leadDistance < 0.25f;
+                if (!consumed && leadDistance > Distance3(points[2], playerPos))
+                {
+                    const app::Vector3 a = points[1], b = points[2];
+                    const float leg = Distance3(a, b);
+                    if (leg > 0.01f)
+                    {
+                        const app::Vector3 dir{ (b.x-a.x)/leg, (b.y-a.y)/leg, (b.z-a.z)/leg };
+                        const app::Vector3 rel{ playerPos.x-a.x, playerPos.y-a.y, playerPos.z-a.z };
+                        const float along = rel.x*dir.x + rel.y*dir.y + rel.z*dir.z;
+                        const float perpSq = rel.x*rel.x + rel.y*rel.y + rel.z*rel.z - along*along;
+                        // Beyond the anchor and still beside the following leg: the anchor is behind us.
+                        consumed = along > 0.5f && perpSq < 9.0f;
+                    }
+                }
+                if (!consumed)
+                    break;
+                if (G::espDiagnostic)
+                    il2cppi_log_write("NavConsume: point=(" + std::to_string(points[1].x) + "," +
+                        std::to_string(points[1].y) + "," + std::to_string(points[1].z) +
+                        ") lead=" + std::to_string(leadDistance));
                 points.erase(points.begin() + 1);
+            }
             return WalkPolylineLength(points);
         };
         // One line per change, so a prep route that goes to the wrong place is visible immediately.

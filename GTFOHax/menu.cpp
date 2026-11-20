@@ -792,7 +792,8 @@ void RenderTabAimbot()
 
 // Render-thread controls: change only P0; route geometry and clipping stay identical.
 static bool useCameraSampledOrigin=true;
-static bool smoothNavOrigin = false;
+static bool smoothNavOrigin = true;
+static float navOriginHalfLifeMs = 16.0f;
 enum class OriginTraceState { Idle, Armed, Capturing, Finished };
 static OriginTraceState originTraceState = OriginTraceState::Idle;
 static unsigned long long originTraceSampledFrames = 0;
@@ -817,6 +818,8 @@ void RenderTabMisc()
     ImGui::Checkbox("Objective assistant", &G::navAssistantEnabled);
     ImGui::Checkbox("Camera-sampled route start (B)", &useCameraSampledOrigin);
     ImGui::Checkbox("Smooth route start (experimental)", &smoothNavOrigin);
+    if (smoothNavOrigin)
+        ImGui::SliderFloat("Route start smoothing half-life", &navOriginHalfLifeMs, 8.0f, 200.0f, "%.0f ms");
     if (ImGui::Button("Arm first-segment trace")) {
         originTraceState = OriginTraceState::Armed;
         originTraceSampledFrames = 0;
@@ -1774,8 +1777,9 @@ struct NavOriginSmoother {
             || dt < 0.0f || dt > 0.10f || dx*dx + dy*dy + dz*dz > 2.25f) {
             position = raw;
         } else {
-            // Frame-rate-independent interpolation with a 16 ms half-life; no extrapolation.
-            const float alpha = -std::expm1(-0.69314718f * dt / 0.016f);
+            // Frame-rate-independent smoothing; no extrapolation.
+            const float halfLifeSeconds = navOriginHalfLifeMs * 0.001f;
+            const float alpha = -std::expm1(-0.69314718f * dt / halfLifeSeconds);
             position.x += alpha * (raw.x - position.x);
             position.y += alpha * (raw.y - position.y);
             position.z += alpha * (raw.z - position.z);
@@ -1855,7 +1859,7 @@ void RenderNavPath()
             ImVec2 a{},b{},c{},d{},smoothA{},smoothB{};
             const bool vs = screen(smoothStart, smoothA, smoothB);
             bool va=screen(live,a,b), vb=valid && screen(sample.position,c,d);
-            char msg[1024]; snprintf(msg,sizeof(msg),"NavHeadAB: frame=%d route=%s mode=%s sampleSeq=%llu valid=%d geomSeq=%llu geomPoints=%zu geomOrigin=(%.3f,%.3f,%.3f) p0A=(%.3f,%.3f,%.3f) p0B=(%.3f,%.3f,%.3f) v=(%.3f,%.3f,%.3f) p1=(%.3f,%.3f,%.3f) A=%d(%.1f,%.1f)-(%.1f,%.1f) B=%d(%.1f,%.1f)-(%.1f,%.1f) smoothOn=%d p0Smooth=(%.4f,%.4f,%.4f) S=%d(%.1f,%.1f)-(%.1f,%.1f)", ImGui::GetFrameCount(),name,cameraSampled?"B":"A",sample.sequence,valid,ESP::navGeometrySequence,ESP::navGeometryPointCount,ESP::navGeometryOrigin.x,ESP::navGeometryOrigin.y,ESP::navGeometryOrigin.z,live.x,live.y,live.z,sample.position.x,sample.position.y,sample.position.z,traceVelocity.x,traceVelocity.y,traceVelocity.z,route[1].x,route[1].y,route[1].z,va,a.x,a.y,b.x,b.y,vb,c.x,c.y,d.x,d.y, smoothNavOrigin, smoothStart.x,smoothStart.y,smoothStart.z,vs,smoothA.x,smoothA.y,smoothB.x,smoothB.y);
+            char msg[1024]; snprintf(msg,sizeof(msg),"NavHeadAB: frame=%d route=%s mode=%s sampleSeq=%llu valid=%d geomSeq=%llu geomPoints=%zu geomOrigin=(%.3f,%.3f,%.3f) p0A=(%.3f,%.3f,%.3f) p0B=(%.3f,%.3f,%.3f) v=(%.3f,%.3f,%.3f) p1=(%.3f,%.3f,%.3f) A=%d(%.1f,%.1f)-(%.1f,%.1f) B=%d(%.1f,%.1f)-(%.1f,%.1f) smoothOn=%d p0Smooth=(%.4f,%.4f,%.4f) S=%d(%.1f,%.1f)-(%.1f,%.1f) halfLifeMs=%.1f", ImGui::GetFrameCount(),name,cameraSampled?"B":"A",sample.sequence,valid,ESP::navGeometrySequence,ESP::navGeometryPointCount,ESP::navGeometryOrigin.x,ESP::navGeometryOrigin.y,ESP::navGeometryOrigin.z,live.x,live.y,live.z,sample.position.x,sample.position.y,sample.position.z,traceVelocity.x,traceVelocity.y,traceVelocity.z,route[1].x,route[1].y,route[1].z,va,a.x,a.y,b.x,b.y,vb,c.x,c.y,d.x,d.y, smoothNavOrigin, smoothStart.x,smoothStart.y,smoothStart.z,vs,smoothA.x,smoothA.y,smoothB.x,smoothB.y,navOriginHalfLifeMs);
             il2cppi_log_write(msg);
         };
         trace("main",points);trace("main-prep",prepPoints);
