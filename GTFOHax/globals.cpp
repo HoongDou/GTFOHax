@@ -54,6 +54,7 @@ namespace G {
     app::Matrix4x4 w2CamMatrix;
     app::Matrix4x4 projMatrix;
     app::Matrix4x4 viewMatrix;
+    NavOriginSample updateNavOrigin{}, renderNavOrigin{};
     app::Matrix4x4 renderViewMatrix;
     app::PlayerAgent* localPlayer;
     int32_t screenHeight;

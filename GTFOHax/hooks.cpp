@@ -1129,6 +1129,8 @@ void Hooks::hkLocalPlayerAgent_Update(app::LocalPlayerAgent* __this, MethodInfo*
         G::w2CamMatrix = app::Camera_get_worldToCameraMatrix(G::mainCamera, NULL);
         G::projMatrix = app::Camera_get_projectionMatrix(G::mainCamera, NULL);
         G::viewMatrix = Math::MatrixMult(G::projMatrix, G::w2CamMatrix);
+        auto owner=reinterpret_cast<app::PlayerAgent*>(__this);
+        G::updateNavOrigin={owner->fields._.m_position,owner,G::mainCamera,G::updateNavOrigin.sequence+1};
     }
 
     // Handle custom fullbright light

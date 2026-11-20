@@ -518,6 +518,9 @@ namespace ESP
     extern std::vector<app::Vector3> navPathPoints;
     extern std::string navPathLabel;
     extern float navPathLength;
+    extern unsigned long long navGeometrySequence;
+    extern app::Vector3 navGeometryOrigin;
+    extern size_t navGeometryPointCount;
     extern int navPathDoors;
     extern int navPathLockedDoors;
 

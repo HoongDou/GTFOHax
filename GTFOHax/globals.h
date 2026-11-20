@@ -85,6 +85,13 @@ namespace G {
     extern app::Matrix4x4 w2CamMatrix;
     extern app::Matrix4x4 projMatrix;
     extern app::Matrix4x4 viewMatrix;
+    struct NavOriginSample {
+        app::Vector3 position{};
+        app::PlayerAgent* owner{};
+        app::Camera* camera{};
+        unsigned long long sequence{};
+    };
+    extern NavOriginSample updateNavOrigin, renderNavOrigin;
     extern app::Matrix4x4 renderViewMatrix;
     extern app::PlayerAgent* localPlayer;
     extern int32_t screenHeight;

@@ -2016,6 +2016,9 @@ namespace ESP
     std::vector<app::Vector3> navPathPoints;
     std::string navPathLabel;
     float navPathLength = 0.0f;
+    unsigned long long navGeometrySequence = 0;
+    app::Vector3 navGeometryOrigin{};
+    size_t navGeometryPointCount = 0;
     int navPathDoors = 0;
     int navPathLockedDoors = 0;
     std::vector<app::Vector3> bulkheadPathPoints;
@@ -2365,6 +2368,7 @@ namespace ESP
         static app::AIG_CourseNode* geometryPlayerNode = nullptr;
         static ULONGLONG geometryStamp = 0;
         static app::Vector3 geometryOrigin{};
+        static unsigned long long geometrySequence = 0;
         // Door on the current route that still needs something before it opens.
         static PrepRequirement requirement;
         static ULONGLONG prepPoll = 0;
@@ -2535,6 +2539,7 @@ namespace ESP
                             } else coarseSegments = !RefineWalkPolyline(next, true);
                         }
                         geometryPortals=portals;geometryTarget=chosen->position;geometryPlayerNode=playerNode;geometryStamp=now;geometryOrigin=playerPos;
+                        ++geometrySequence;
                     }
                     // Do not discard the first NavMesh corner just because it is near the player.
                     mainPoints = std::move(next);
@@ -2661,6 +2666,7 @@ namespace ESP
         const auto selectedState=std::find_if(targets.begin(),targets.end(),[&](const NavTarget& t){return t.identity==mainIdentity;});
         const bool selectedDone=navManualTarget && selectedState!=targets.end() && selectedState->solved;
         navPathPoints = mainPoints; navPathLabel = mainLabel + (selectedDone ? " [DONE]" : "") + (coarseSegments ? " [course segments: local path unverified]" : "") + (alarmInfo.empty() ? "" : " [" + alarmInfo + "]"); navPathLength = length;
+        navGeometrySequence = geometrySequence; navGeometryOrigin = geometryOrigin; navGeometryPointCount = mainPoints.size();
         navPathDoors = doors; navPathLockedDoors = locked;
         navPrepPathPoints = prepPoints; navPrepPathLabel = prepLabel; navPrepPathLength = prepLength;
         branchRoutes=branchPlans;

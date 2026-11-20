@@ -789,6 +789,10 @@ void RenderTabAimbot()
     ImGui::Combo("##AimPriorityEnemyAimbot", aimPriority, priorityItems, IM_ARRAYSIZE(priorityItems));
 }
 
+// Render-thread controls: change only P0; route geometry and clipping stay identical.
+static bool useCameraSampledOrigin=true;
+static int originTraceFrames=0;
+
 void RenderTabMisc()
 {
     ImGui::Hotkey(I18N::T("misc_toggle_menu_key"), G::menuKey);
@@ -807,6 +811,8 @@ void RenderTabMisc()
 
     // Navigation controls get their own block instead of being squeezed onto one line.
     ImGui::Checkbox("Objective assistant", &G::navAssistantEnabled);
+    ImGui::Checkbox("Camera-sampled route start (B)", &useCameraSampledOrigin);
+    if(ImGui::Button("Trace first segment (24 frames)")) originTraceFrames=24;
     ImGui::Checkbox("Fine navigation (experimental)", &ESP::fineNavigationEnabled);
     if (ESP::fineNavigationEnabled) {
         std::lock_guard<std::mutex> lock(G::navMtx);
@@ -1766,6 +1772,35 @@ void RenderNavPath()
     if (!projection.usable())
         return;
 
+    const auto sample=G::renderNavOrigin;
+    const bool valid=sample.sequence && sample.owner==G::localPlayer && sample.camera==G::mainCamera && NavFinite(sample.position);
+    const auto live=G::localPlayer->fields._.m_position;
+    static app::Vector3 tracePreviousLive{};
+    static ULONGLONG tracePreviousTick=0;
+    const ULONGLONG traceNow=GetTickCount64();
+    const double traceDt=tracePreviousTick ? (traceNow-tracePreviousTick)/1000.0 : 0.0;
+    const app::Vector3 traceVelocity = traceDt > 0.0 ? app::Vector3{(live.x-tracePreviousLive.x)/static_cast<float>(traceDt),(live.y-tracePreviousLive.y)/static_cast<float>(traceDt),(live.z-tracePreviousLive.z)/static_cast<float>(traceDt)} : app::Vector3{};
+    tracePreviousLive=live; tracePreviousTick=traceNow;
+    const auto start=(useCameraSampledOrigin && valid)?sample.position:live;
+    if(originTraceFrames>0) {
+        --originTraceFrames;
+        auto trace=[&](const char* name,const std::vector<app::Vector3>& route) {
+            if(route.size()<2) return;
+            auto screen=[&](app::Vector3 p,ImVec2& a,ImVec2& b) {
+                NavClipPoint ca,cb;
+                if(!ClipNavSegment(projection,p,route[1],ca,cb)) return false;
+                a=NavToScreen(projection,ca); b=NavToScreen(projection,cb);
+                return NavScreenFinite(a)&&NavScreenFinite(b);
+            };
+            ImVec2 a{},b{},c{},d{};
+            bool va=screen(live,a,b), vb=valid && screen(sample.position,c,d);
+            char msg[800]; snprintf(msg,sizeof(msg),"NavHeadAB: frame=%d route=%s mode=%s sampleSeq=%llu valid=%d geomSeq=%llu geomPoints=%zu geomOrigin=(%.3f,%.3f,%.3f) p0A=(%.3f,%.3f,%.3f) p0B=(%.3f,%.3f,%.3f) v=(%.3f,%.3f,%.3f) p1=(%.3f,%.3f,%.3f) A=%d(%.1f,%.1f)-(%.1f,%.1f) B=%d(%.1f,%.1f)-(%.1f,%.1f)", ImGui::GetFrameCount(),name,useCameraSampledOrigin&&valid?"B":"A",sample.sequence,valid,ESP::navGeometrySequence,ESP::navGeometryPointCount,ESP::navGeometryOrigin.x,ESP::navGeometryOrigin.y,ESP::navGeometryOrigin.z,live.x,live.y,live.z,sample.position.x,sample.position.y,sample.position.z,traceVelocity.x,traceVelocity.y,traceVelocity.z,route[1].x,route[1].y,route[1].z,va,a.x,a.y,b.x,b.y,vb,c.x,c.y,d.x,d.y);
+            il2cppi_log_write(msg);
+        };
+        trace("main",points);trace("main-prep",prepPoints);
+        trace("secondary",branches[0].points);trace("secondary-prep",branches[0].prepPoints);
+        trace("additional",branches[1].points);trace("additional-prep",branches[1].prepPoints);
+    }
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
     const ImU32 lineColor = IM_COL32(80, 200, 255, 220);
 
@@ -1773,7 +1808,7 @@ void RenderNavPath()
     // can be a whole frame stale. Feed the live position in at draw time so the line starts at the
     // player, but do it here, on a local copy, so the shared route buffer stays untouched.
     if (G::localPlayer && !points.empty())
-        points.front() = G::localPlayer->fields._.m_position;
+        points.front() = start;
 
     DrawNavRoute(draw, projection, points, lineColor);
 
@@ -1781,7 +1816,7 @@ void RenderNavPath()
     if (!prepLabel.empty() && prepPoints.size() >= 2)
     {
         if (G::localPlayer)
-            prepPoints.front() = G::localPlayer->fields._.m_position;
+            prepPoints.front() = start;
 
         const ImU32 prepColor = IM_COL32(255, 170, 60, 220);
         DrawNavRoute(draw, projection, prepPoints, prepColor);
@@ -1816,7 +1851,7 @@ void RenderNavPath()
     for(size_t i=0;i<branches.size();++i) {
         auto renderBranch=[&](std::vector<app::Vector3>& route,const std::string& text,float metres,ImU32 color) {
             if(route.size()<2) return;
-            if(G::localPlayer) route.front()=G::localPlayer->fields._.m_position;
+            if(G::localPlayer) route.front()=start;
             DrawNavRoute(draw,projection,route,color);
             ImVec2 endpoint;
             if(ProjectNavPoint(projection,route.back(),endpoint)) {
@@ -1940,6 +1975,7 @@ void RenderESP()
     {
         std::lock_guard<std::mutex> lock(G::matrixMtx);
         G::renderViewMatrix = G::viewMatrix;
+        G::renderNavOrigin = G::updateNavOrigin;
     }
 
     G::screenHeight = app::Screen_get_height(NULL);
