@@ -12,6 +12,7 @@
 #include <iostream>
 #include <string>
 #include <cmath>
+#include <chrono>
 #include <helpers.h>
 #include "utils/math.h"
 
@@ -791,7 +792,10 @@ void RenderTabAimbot()
 
 // Render-thread controls: change only P0; route geometry and clipping stay identical.
 static bool useCameraSampledOrigin=true;
-static int originTraceFrames=0;
+static bool smoothNavOrigin = false;
+enum class OriginTraceState { Idle, Armed, Capturing, Finished };
+static OriginTraceState originTraceState = OriginTraceState::Idle;
+static unsigned long long originTraceSampledFrames = 0;
 
 void RenderTabMisc()
 {
@@ -812,7 +816,15 @@ void RenderTabMisc()
     // Navigation controls get their own block instead of being squeezed onto one line.
     ImGui::Checkbox("Objective assistant", &G::navAssistantEnabled);
     ImGui::Checkbox("Camera-sampled route start (B)", &useCameraSampledOrigin);
-    if(ImGui::Button("Trace first segment (24 frames)")) originTraceFrames=24;
+    ImGui::Checkbox("Smooth route start (experimental)", &smoothNavOrigin);
+    if (ImGui::Button("Arm first-segment trace")) {
+        originTraceState = OriginTraceState::Armed;
+        originTraceSampledFrames = 0;
+    }
+    if (originTraceState == OriginTraceState::Armed)
+        ImGui::TextUnformatted("READY: close menu to start; reopen it to stop");
+    else if (originTraceState == OriginTraceState::Finished)
+        ImGui::Text("FINISHED: %llu frames recorded", originTraceSampledFrames);
     ImGui::Checkbox("Fine navigation (experimental)", &ESP::fineNavigationEnabled);
     if (ESP::fineNavigationEnabled) {
         std::lock_guard<std::mutex> lock(G::navMtx);
@@ -1731,9 +1743,52 @@ static void DrawNavRoute(ImDrawList* draw, const NavProjection& projection,
         if (!NavScreenFinite(a) || !NavScreenFinite(b))
             continue;
         draw->AddLine(a, b, color, 2.0f);
-        draw->AddCircleFilled(a, 2.0f, color);
+        // For the first segment, `a` may be a temporary screen-edge/near-plane
+        // intersection rather than a real route vertex. Do not mark that
+        // transient clip point; P0->P1 and all Partial geometry remain drawn.
+        if (i > 1)
+            draw->AddCircleFilled(a, 2.0f, color);
     }
 }
+
+struct NavOriginSmoother {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point lastFrame{};
+    const void* owner = nullptr;
+    const void* camera = nullptr;
+    bool cameraSampled = false;
+    bool ready = false;
+    app::Vector3 position{};
+    app::Vector3 lastRaw{};
+
+    app::Vector3 Update(app::Vector3 raw, const void* nextOwner, const void* nextCamera,
+        bool nextCameraSampled, Clock::time_point now)
+    {
+        if (!NavFinite(raw)) {
+            ready = false;
+            return raw;
+        }
+        const float dt = std::chrono::duration<float>(now - lastFrame).count();
+        const float dx = raw.x - lastRaw.x, dy = raw.y - lastRaw.y, dz = raw.z - lastRaw.z;
+        if (!ready || owner != nextOwner || camera != nextCamera || cameraSampled != nextCameraSampled
+            || dt < 0.0f || dt > 0.10f || dx*dx + dy*dy + dz*dz > 2.25f) {
+            position = raw;
+        } else {
+            // Frame-rate-independent interpolation with a 16 ms half-life; no extrapolation.
+            const float alpha = -std::expm1(-0.69314718f * dt / 0.016f);
+            position.x += alpha * (raw.x - position.x);
+            position.y += alpha * (raw.y - position.y);
+            position.z += alpha * (raw.z - position.z);
+        }
+        lastFrame = now;
+        lastRaw = raw;
+        owner = nextOwner;
+        camera = nextCamera;
+        cameraSampled = nextCameraSampled;
+        ready = true;
+        return position;
+    }
+};
 
 void RenderNavPath()
 {
@@ -1781,9 +1836,14 @@ void RenderNavPath()
     const double traceDt=tracePreviousTick ? (traceNow-tracePreviousTick)/1000.0 : 0.0;
     const app::Vector3 traceVelocity = traceDt > 0.0 ? app::Vector3{(live.x-tracePreviousLive.x)/static_cast<float>(traceDt),(live.y-tracePreviousLive.y)/static_cast<float>(traceDt),(live.z-tracePreviousLive.z)/static_cast<float>(traceDt)} : app::Vector3{};
     tracePreviousLive=live; tracePreviousTick=traceNow;
-    const auto start=(useCameraSampledOrigin && valid)?sample.position:live;
-    if(originTraceFrames>0) {
-        --originTraceFrames;
+    const bool cameraSampled = useCameraSampledOrigin && valid;
+    const auto rawStart = cameraSampled ? sample.position : live;
+    static NavOriginSmoother smoother;
+    const auto smoothStart = smoother.Update(rawStart, G::localPlayer, G::mainCamera,
+        cameraSampled, NavOriginSmoother::Clock::now());
+    const auto start = smoothNavOrigin ? smoothStart : rawStart;
+    if (!G::showMenu && originTraceState == OriginTraceState::Capturing) {
+        ++originTraceSampledFrames;
         auto trace=[&](const char* name,const std::vector<app::Vector3>& route) {
             if(route.size()<2) return;
             auto screen=[&](app::Vector3 p,ImVec2& a,ImVec2& b) {
@@ -1792,9 +1852,10 @@ void RenderNavPath()
                 a=NavToScreen(projection,ca); b=NavToScreen(projection,cb);
                 return NavScreenFinite(a)&&NavScreenFinite(b);
             };
-            ImVec2 a{},b{},c{},d{};
+            ImVec2 a{},b{},c{},d{},smoothA{},smoothB{};
+            const bool vs = screen(smoothStart, smoothA, smoothB);
             bool va=screen(live,a,b), vb=valid && screen(sample.position,c,d);
-            char msg[800]; snprintf(msg,sizeof(msg),"NavHeadAB: frame=%d route=%s mode=%s sampleSeq=%llu valid=%d geomSeq=%llu geomPoints=%zu geomOrigin=(%.3f,%.3f,%.3f) p0A=(%.3f,%.3f,%.3f) p0B=(%.3f,%.3f,%.3f) v=(%.3f,%.3f,%.3f) p1=(%.3f,%.3f,%.3f) A=%d(%.1f,%.1f)-(%.1f,%.1f) B=%d(%.1f,%.1f)-(%.1f,%.1f)", ImGui::GetFrameCount(),name,useCameraSampledOrigin&&valid?"B":"A",sample.sequence,valid,ESP::navGeometrySequence,ESP::navGeometryPointCount,ESP::navGeometryOrigin.x,ESP::navGeometryOrigin.y,ESP::navGeometryOrigin.z,live.x,live.y,live.z,sample.position.x,sample.position.y,sample.position.z,traceVelocity.x,traceVelocity.y,traceVelocity.z,route[1].x,route[1].y,route[1].z,va,a.x,a.y,b.x,b.y,vb,c.x,c.y,d.x,d.y);
+            char msg[1024]; snprintf(msg,sizeof(msg),"NavHeadAB: frame=%d route=%s mode=%s sampleSeq=%llu valid=%d geomSeq=%llu geomPoints=%zu geomOrigin=(%.3f,%.3f,%.3f) p0A=(%.3f,%.3f,%.3f) p0B=(%.3f,%.3f,%.3f) v=(%.3f,%.3f,%.3f) p1=(%.3f,%.3f,%.3f) A=%d(%.1f,%.1f)-(%.1f,%.1f) B=%d(%.1f,%.1f)-(%.1f,%.1f) smoothOn=%d p0Smooth=(%.4f,%.4f,%.4f) S=%d(%.1f,%.1f)-(%.1f,%.1f)", ImGui::GetFrameCount(),name,cameraSampled?"B":"A",sample.sequence,valid,ESP::navGeometrySequence,ESP::navGeometryPointCount,ESP::navGeometryOrigin.x,ESP::navGeometryOrigin.y,ESP::navGeometryOrigin.z,live.x,live.y,live.z,sample.position.x,sample.position.y,sample.position.z,traceVelocity.x,traceVelocity.y,traceVelocity.z,route[1].x,route[1].y,route[1].z,va,a.x,a.y,b.x,b.y,vb,c.x,c.y,d.x,d.y, smoothNavOrigin, smoothStart.x,smoothStart.y,smoothStart.z,vs,smoothA.x,smoothA.y,smoothB.x,smoothB.y);
             il2cppi_log_write(msg);
         };
         trace("main",points);trace("main-prep",prepPoints);
@@ -1957,6 +2018,11 @@ void RenderNavAssistant()
 
 void RenderESP()
 {
+    if (!G::showMenu && originTraceState == OriginTraceState::Armed) {
+        originTraceState = OriginTraceState::Capturing;
+        il2cppi_log_write("NavHeadAB: capture-start menu-closed");
+    }
+
     if (app::GameStateManager_get_CurrentStateName(NULL) != app::eGameStateName__Enum::InLevel)
         return;
 
@@ -2041,6 +2107,13 @@ void RenderESP()
 
 void DrawMenu()
 {
+    if (originTraceState == OriginTraceState::Capturing) {
+        originTraceState = OriginTraceState::Finished;
+        char msg[128];
+        snprintf(msg, sizeof(msg), "NavHeadAB: capture-stop menu-opened frames=%llu", originTraceSampledFrames);
+        il2cppi_log_write(msg);
+    }
+
     static int page = 0;
     static const int TAB_COUNT = 5;
 
