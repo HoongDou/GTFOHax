@@ -34,7 +34,7 @@ namespace ESP
     static void ReadDoorLockRequirement(void* portal, uint32_t& keyId, uint32_t& bulkheadKeyId, bool& puzzle,
                                       app::LG_BulkheadDoorController_Core** bulkheadOut);
     enum class KeyLocation { NotObserved, OnGround, Carried };
-    static KeyLocation FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel, app::AIG_CourseNode** outNode = nullptr);
+    static KeyLocation FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel, app::AIG_CourseNode** outNode = nullptr, const char* familyHint = nullptr);
     static int DoorStatusOf(void* portal, bool& breakable);
     static bool DoorStatusIsPassable(int status);
     static bool IsLockedBulkheadPortal(void* portal);
@@ -644,6 +644,35 @@ namespace ESP
                 addTarget("Exit", "", 0, app::Transform_get_position(align, NULL), false);
         }
 
+        // Terminal objectives (SpecialTerminalCommand and friends) are registered objective items too, but no
+        // target was ever created for them, so a branch layer whose objective is "type a command at a terminal"
+        // had nothing to point at. Only terminals the objective itself registered are added.
+        {
+            std::lock_guard<std::mutex> terminalsLock(G::worldTerminalsMtx);
+            for (auto& terminal : worldTerminals)
+            {
+                if (!terminal.alive()) continue;
+                auto owner = objectiveOwners.find(reinterpret_cast<void*>(terminal.terminalItem));
+                if (owner == objectiveOwners.end()) continue;
+                addTarget("Terminal", "", terminal.terminalItem->fields.m_serialNumber,
+                    terminal.terminalItem->fields.m_position,
+                    app::LG_ComputerTerminal_get_ObjectiveItemSolved(terminal.terminalItem, NULL),
+                    false, false, true, reinterpret_cast<uintptr_t>(terminal.terminalItem));
+            }
+        }
+
+        // A finished layer must stop drawing its route. GTFO keeps the objective items registered after a layer
+        // completes, so the per-item flags are not enough: eWardenObjectiveStatus 40 means the item is solved.
+        if (manager && manager->fields.m_stateReplicator)
+        {
+            const auto& wardenState = manager->fields.m_stateReplicator->fields.m_currentState;
+            const int layerStatus[3] = { static_cast<int>(wardenState.main_status),
+                                        static_cast<int>(wardenState.second_status),
+                                        static_cast<int>(wardenState.third_status) };
+            for (auto& target : targets)
+                if (target.layer >= 0 && target.layer < 3 && layerStatus[target.layer] == 40)
+                    target.solved = true;
+        }
         std::lock_guard<std::mutex> lock(G::navMtx);
         static void* historyPlayer = nullptr;
         static auto historyDimension = dimension;
@@ -1227,13 +1256,15 @@ namespace ESP
 
     // Finds the world key item that opens this door. Returns false when no such key is lying around
     // (already taken, or not spawned yet) - the caller then points at the door itself instead.
-    static KeyLocation FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel, app::AIG_CourseNode** outNode)
+    static KeyLocation FindWorldKeyById(uint32_t dataBlockId, app::Vector3& outPos, std::string& outLabel,
+                                       app::AIG_CourseNode** outNode, const char* familyHint)
     {
         if(outNode)*outNode=nullptr;
-        if(!dataBlockId || !G::localPlayer)return KeyLocation::NotObserved;
+        if(!G::localPlayer)return KeyLocation::NotObserved;
         // Pocket keys survive destruction of the world pickup; this also works on mid-level injection.
-        if(app::PlayerBackpackManager_HasPocketItem_Local(dataBlockId,NULL))
+        if(dataBlockId && app::PlayerBackpackManager_HasPocketItem_Local(dataBlockId,NULL))
         {outPos=G::localPlayer->fields._.m_position;outLabel="Key (local inventory)";return KeyLocation::Carried;}
+        if(dataBlockId)
         for(int32_t slot=0;slot<4;++slot) {
             int32_t index=slot;app::PlayerAgent* player=nullptr;
             if(!app::PlayerManager_2_TryGetPlayerAgent(&index,&player,NULL)||!player)continue;
@@ -1243,31 +1274,86 @@ namespace ESP
         }
         auto playerNode=PlayerCourseNode();
         std::lock_guard<std::mutex> lock(G::worldKeyMtx);
-        WorldKeyItem* best=nullptr;app::AIG_CourseNode* bestNode=nullptr;
-        float bestCost=FLT_MAX;KeyLocation bestState=KeyLocation::NotObserved;
+
+        // A key has three states, not two: lying in the world, held by somebody, or already consumed. A
+        // consumed bulkhead key keeps reporting PickedUp with no holder and must never be used as a
+        // destination - that is what made the prep route point at a key that no longer exists.
+        // Priority, highest first: a key somebody already holds (usable immediately) > a key that is
+        // reachable without opening anything > a key that is only reachable through a door that still needs
+        // something. Within one rank: lower key number first (bulkhead keys are handed out by tier), then the
+        // shorter walk. A consumed key never enters the pool at all.
+        struct Candidate { WorldKeyItem* key; app::AIG_CourseNode* node; float cost; bool carried; int rank; int keyNum; std::string name; uint32_t id; };
+        std::vector<Candidate> pool;
         for(auto& key:worldKeys)
         {
             if(!key.alive())continue;
-            key.update();auto keyItem=key.keyItem->fields.m_keyItem;
-            if(!keyItem || keyItem->fields._DataBlockID_k__BackingField!=dataBlockId)continue;
-            const bool carried=static_cast<int>(key.state.status)==1;
+            key.update();
+            auto keyItem=key.keyItem->fields.m_keyItem;
+            if(!keyItem)continue;
+            const int status=static_cast<int>(key.state.status);
+            const bool heldByPlayer=FieldPtrOf(key.keyItem,"<PickedUpByPlayer>k__BackingField")!=nullptr;
+            const bool carried=status==1 && heldByPlayer;
+            const bool consumed=status==1 && !heldByPlayer;
             auto node=app::KeyItemPickup_Core_get_SpawnNode(key.keyItem,NULL);
+            const int keyNum=static_cast<int>(keyItem->fields.m_keyNum);
+            std::string name=il2cppi_to_string(keyItem->fields.m_keyName)+"_"+std::to_string(keyNum);
             float cost=0;
-            if(!carried) {
+            int rank=0;
+            if(!carried && !consumed) {
                 std::vector<app::AIG_CourseNode*> chain;
-                if(!node || !FindCoursePath(playerNode,node,chain,cost,nullptr,nullptr,false,nullptr,true))continue;
+                if(!node)continue;
+                // rank 0: every portal on the way is already passable. rank 1: reachable only through a door
+                // that still wants a key / cell / scan - the usual "next tier" key, kept but ranked lower.
+                if(FindCoursePath(playerNode,node,chain,cost,nullptr,nullptr,true,nullptr,true)) rank=0;
+                else { rank=1; if(!FindCoursePath(playerNode,node,chain,cost,nullptr,nullptr,false,nullptr,true))continue; }
                 cost+=Distance3(key.state.placement.position,app::AIG_CourseNode_get_Position(node,NULL));
             }
-            if(!best || (carried && bestState!=KeyLocation::Carried)
-                || (carried==(bestState==KeyLocation::Carried) && cost<bestCost))
-            {best=&key;bestNode=node;bestCost=cost;bestState=carried?KeyLocation::Carried:KeyLocation::OnGround;}
+            if (G::espDiagnostic)
+                il2cppi_log_write("KeyProbe: id="+std::to_string(keyItem->fields._DataBlockID_k__BackingField)
+                    +" want="+std::to_string(dataBlockId)+" status="+std::to_string(status)
+                    +" holder="+std::to_string(heldByPlayer?1:0)+" carried="+std::to_string(carried?1:0)
+                    +" consumed="+std::to_string(consumed?1:0)+" rank="+std::to_string(rank)
+                    +" num="+std::to_string(keyNum)+" key="+name);
+            if(consumed)continue;
+            pool.push_back({&key,node,cost,carried,rank,keyNum,name,keyItem->fields._DataBlockID_k__BackingField});
         }
-        if(!best)return KeyLocation::NotObserved;
-        auto item=best->keyItem->fields.m_keyItem;
-        outPos=best->state.placement.position;
+
+        auto better=[](const Candidate& c, const Candidate* best)->bool {
+            if(!best) return true;
+            if(c.carried!=best->carried) return c.carried;
+            if(c.rank!=best->rank) return c.rank<best->rank;
+            if(c.keyNum!=best->keyNum) return c.keyNum<best->keyNum;
+            return c.cost<best->cost;
+        };
+        auto pick=[&](bool matchExact, const Candidate* keep)->const Candidate* {
+            const Candidate* best=keep;
+            for(const auto& c:pool)
+            {
+                if(matchExact && c.id!=dataBlockId) continue;
+                if(!matchExact && (!familyHint || c.name.find(familyHint)==std::string::npos)) continue;
+                if(better(c,best)) best=&c;
+            }
+            return best;
+        };
+
+        const Candidate* chosen=pick(true,nullptr);
+        bool usedFamily=false;
+        if(!chosen && familyHint)
+        {
+            chosen=pick(false,nullptr);
+            usedFamily=(chosen!=nullptr);
+        }
+
+        if(!chosen)return KeyLocation::NotObserved;
+
+        auto item=chosen->key->keyItem->fields.m_keyItem;
+        outPos=chosen->key->state.placement.position;
         outLabel="Key "+il2cppi_to_string(item->fields.m_keyName)+"_"+std::to_string(item->fields.m_keyNum);
-        if(outNode)*outNode=bestNode;
-        return bestState;
+        if(usedFamily)outLabel+=" (family)";
+        if(outNode)*outNode=chosen->node;
+        if (G::espDiagnostic && usedFamily)
+            il2cppi_log_write("KeyFamily: want="+std::to_string(dataBlockId)+" used="+outLabel);
+        return chosen->carried?KeyLocation::Carried:KeyLocation::OnGround;
     }
 
     struct PrepRequirement
@@ -1378,7 +1464,7 @@ namespace ESP
             app::Vector3 pos{}; std::string name;
             app::AIG_CourseNode* keyNode=nullptr;
             const auto state = FindWorldKeyById(r.key,pos,name,&keyNode);
-            if (state == KeyLocation::NotObserved) { label = "Waiting for key data"; return false; }
+            // Keep going to the controller/door; the label below says whether a key is in hand.
             if (state == KeyLocation::OnGround) return routeTo(pos,name,keyNode);
             // The key is carried; continue at the exact controller or this side of the door.
         }
@@ -2179,9 +2265,10 @@ namespace ESP
                     auto keyId=static_cast<uint32_t>(FieldIntOf(interaction,"m_keyItemDatablockId"));
                     std::string name;
                     app::AIG_CourseNode* keyNode=nullptr;
-                    const auto key=FindWorldKeyById(keyId,position,name,&keyNode);
+                    const auto key=FindWorldKeyById(keyId,position,name,&keyNode,"BULKHEAD");
                     rejected += " [dc="+std::to_string(reinterpret_cast<uintptr_t>(dc.bulkheadDC))+" keyId="+std::to_string(keyId)+" "+name+"]";
-                    if(key==KeyLocation::NotObserved){++keyMissing;continue;}
+                    // No key data is not the same as "no destination": keep the controller so the branch line
+                    // still points at the door that needs the key.
                     if(key==KeyLocation::OnGround) {
                         node=keyNode;
                         for(float radius:{2.0f,4.0f,8.0f})
@@ -2259,6 +2346,22 @@ namespace ESP
             }
         }
         if(!entranceUnlocked) root.visitedDoor=nullptr; // checkpoint/door reset re-arms entry
+        // A layer whose objective is "type a command at a terminal" has no bulkhead controller of its own:
+        // the registered terminal IS the next step, so point at it before the entrance/DC logic runs.
+        if (!branchManualTargets[layer - 1])
+        {
+            const int chainNow = app::WardenObjectiveManager_GetCurrentChainIndex(static_cast<app::LG_LayerType__Enum>(layer), NULL);
+            const NavTarget* terminalTarget = nullptr;
+            for (const auto& t : targets)
+            {
+                if (t.layer != layer || t.chain != chainNow || t.solved || t.held) continue;
+                if (t.label.rfind("Terminal", 0) != 0) continue;
+                terminalTarget = &t; break;
+            }
+            if (terminalTarget && terminalTarget->node
+                && FieldPtrOf(terminalTarget->node, "m_dimension") == FieldPtrOf(from, "m_dimension"))
+                return routeTo(terminalTarget->position, terminalTarget->node, terminalTarget->label);
+        }
         if (branchManualTargets[layer - 1] || entranceUnlocked)
         {
             const int currentChain=app::WardenObjectiveManager_GetCurrentChainIndex(static_cast<app::LG_LayerType__Enum>(layer),NULL);
@@ -2326,13 +2429,14 @@ namespace ESP
             const auto id=static_cast<uint32_t>(FieldIntOf(interaction,"m_keyItemDatablockId"));
             app::Vector3 position{};std::string name;
             app::AIG_CourseNode* keyNode=nullptr;
-            const auto key=FindWorldKeyById(id,position,name,&keyNode);
-            if(key==KeyLocation::NotObserved){label="Branch: waiting for bulkhead key data";return false;}
+            const auto key=FindWorldKeyById(id,position,name,&keyNode,"BULKHEAD");
+            // Keep the line: without key data the controller is still the next thing to walk to.
             if(key==KeyLocation::OnGround)return routeTo(position,keyNode,"Branch: "+name);
             auto terminal=reinterpret_cast<app::LG_GenericTerminalItem*>(active->fields.m_terminalItem);
             if(!terminal||!IsUnityObjectAlive(terminal))return false;
             position=app::LG_GenericTerminalItem_get_LocatorBeaconPosition(terminal,NULL);
-            return routeTo(position,app::LG_BulkheadDoorController_Core_get_SpawnNode(active,NULL),"Branch: Bulkhead DC (key carried)",false,true);
+            return routeTo(position,app::LG_BulkheadDoorController_Core_get_SpawnNode(active,NULL),
+                key==KeyLocation::Carried ? "Branch: Bulkhead DC (key in hand)" : "Branch: Bulkhead DC (needs key)",false,true);
         }
         auto scan=layer==1?active->fields.m_secondaryLayerScanHolder:active->fields.m_thirdLayerScanHolder;
         if(!scan||!IsUnityObjectAlive(scan))return false;
